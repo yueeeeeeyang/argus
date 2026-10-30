@@ -16,7 +16,7 @@ use gpui::{
 use crate::app::{
     ArgusApp, ConnectionCredentialFormState, ConnectionDeletePromptState, ConnectionDialogState,
     ConnectionDirectoryFormState, ConnectionHostKeyPromptState, ConnectionLinkFormState,
-    ConnectionSvnCertificatePromptState, TextInputState,
+    ConnectionRdpCertificatePromptState, ConnectionSvnCertificatePromptState, TextInputState,
 };
 use crate::fonts::ARGUS_UI_FONT_FAMILY;
 use crate::infra::text_selection::{
@@ -24,6 +24,7 @@ use crate::infra::text_selection::{
     slice_character_range,
 };
 use crate::remote::connection::{ConnectionCredentialId, ConnectionLinkKind};
+use crate::remote::rdp_certificate::RdpCertificateDecision;
 use crate::remote::svn_certificate::SvnCertificateDecision;
 use crate::theme::AppTheme;
 use crate::ui::components::dropdown::{Dropdown, DropdownItem, render_dropdown};
@@ -79,6 +80,9 @@ const HOST_KEY_DIALOG_WIDTH: f32 = 520.0;
 /// 证书元信息较长，正文允许滚动而标题和三个明确操作保持固定。
 const SVN_CERTIFICATE_DIALOG_WIDTH: f32 = 680.0;
 const SVN_CERTIFICATE_DIALOG_HEIGHT: f32 = 580.0;
+/// RDP 证书采用相同信息密度，正文滚动且操作和错误固定在底栏。
+const RDP_CERTIFICATE_DIALOG_WIDTH: f32 = 680.0;
+const RDP_CERTIFICATE_DIALOG_HEIGHT: f32 = 580.0;
 /// 主机指纹确认弹窗高度：标题栏 + 说明 + 指纹框 + 底部操作区 + 底部内边距。
 const HOST_KEY_DIALOG_HEIGHT: f32 = CONNECTION_WINDOW_HEADER_HEIGHT
     + 18.0
@@ -497,7 +501,10 @@ impl ConnectionLinkWindow {
             })
         {
             self.form.username_input = TextInputState::from_value(credential.username);
-            if self.form.link_kind == ConnectionLinkKind::Smb {
+            if matches!(
+                self.form.link_kind,
+                ConnectionLinkKind::Smb | ConnectionLinkKind::Rdp
+            ) {
                 self.form.domain_input =
                     TextInputState::from_value(credential.domain.clone().unwrap_or_default());
             }
@@ -732,6 +739,18 @@ pub(crate) fn render(app: &ArgusApp, cx: &mut Context<ArgusApp>) -> impl IntoEle
     };
 
     match dialog {
+        ConnectionDialogState::RdpCertificate(prompt) => render_modal_dialog(
+            ModalDialog {
+                overlay_id: "connection-rdp-certificate-dialog-overlay",
+                container_id: "connection-rdp-certificate-dialog-container",
+                width: RDP_CERTIFICATE_DIALOG_WIDTH,
+                height: RDP_CERTIFICATE_DIALOG_HEIGHT,
+                content: render_rdp_certificate_prompt(prompt, &theme, cx).into_any_element(),
+            },
+            theme,
+            cx,
+        )
+        .into_any_element(),
         ConnectionDialogState::SvnCertificate(prompt) => render_modal_dialog(
             ModalDialog {
                 overlay_id: "connection-svn-certificate-dialog-overlay",
@@ -1025,6 +1044,9 @@ fn preferred_connection_link_modal_height_for(
     if link_kind == ConnectionLinkKind::Smb {
         input_count += 3;
     }
+    if link_kind == ConnectionLinkKind::Rdp {
+        input_count += 1;
+    }
     if visibility.uses_ssh_credentials {
         input_count += 2;
     }
@@ -1075,6 +1097,9 @@ fn render_link_window_content(
         (ConnectionLinkWindowMode::Create, ConnectionLinkKind::Svn) => {
             ("新增 SVN 链接", "关闭新增链接")
         }
+        (ConnectionLinkWindowMode::Create, ConnectionLinkKind::Rdp) => {
+            ("新增 RDP 链接", "关闭新增链接")
+        }
         (ConnectionLinkWindowMode::Edit { .. }, ConnectionLinkKind::Ssh) => {
             ("编辑 SSH 链接", "关闭编辑链接")
         }
@@ -1087,10 +1112,14 @@ fn render_link_window_content(
         (ConnectionLinkWindowMode::Edit { .. }, ConnectionLinkKind::Svn) => {
             ("编辑 SVN 链接", "关闭编辑链接")
         }
+        (ConnectionLinkWindowMode::Edit { .. }, ConnectionLinkKind::Rdp) => {
+            ("编辑 RDP 链接", "关闭编辑链接")
+        }
     };
     let port_placeholder = match form.link_kind {
         ConnectionLinkKind::Ssh => "22",
         ConnectionLinkKind::Smb => "445",
+        ConnectionLinkKind::Rdp => "3389",
         ConnectionLinkKind::Git | ConnectionLinkKind::Svn => "",
     };
     let (password_label, password_placeholder) = match form.link_kind {
@@ -1098,6 +1127,7 @@ fn render_link_window_content(
         ConnectionLinkKind::Smb => ("密码", "必填"),
         ConnectionLinkKind::Git => ("访问令牌", "HTTPS 私有仓库填写"),
         ConnectionLinkKind::Svn => ("密码", "匿名仓库可留空"),
+        ConnectionLinkKind::Rdp => ("密码", "必填"),
     };
     let visibility = connection_link_field_visibility(form.link_kind, &form.url_input.value);
     let is_repository = visibility.is_repository;
@@ -1328,18 +1358,26 @@ fn render_link_window_content(
                         &window_entity,
                         &app_handle,
                     ))
-                    .child(render_link_input_row(
-                        "域/工作组",
-                        ConnectionFormInputTarget::LinkDomain,
-                        &form.domain_input,
-                        focus_handles.domain.clone(),
-                        "可选",
-                        false,
-                        &theme,
-                        &window_entity,
-                        &app_handle,
-                    ))
                 })
+                .when(
+                    matches!(
+                        form.link_kind,
+                        ConnectionLinkKind::Smb | ConnectionLinkKind::Rdp
+                    ),
+                    |this| {
+                        this.child(render_link_input_row(
+                            "域/工作组",
+                            ConnectionFormInputTarget::LinkDomain,
+                            &form.domain_input,
+                            focus_handles.domain.clone(),
+                            "可选",
+                            false,
+                            &theme,
+                            &window_entity,
+                            &app_handle,
+                        ))
+                    },
+                )
                 .when(uses_ssh_credentials, |this| {
                     this.child(render_link_input_row(
                         "私钥路径",
@@ -2526,6 +2564,99 @@ fn render_svn_certificate_prompt(
             }))))
 }
 
+/// 展示本次握手的证书信息及精确授权范围，不为 Enter 设置默认信任动作。
+fn render_rdp_certificate_prompt(
+    displayed: ConnectionRdpCertificatePromptState,
+    theme: &AppTheme,
+    cx: &mut Context<ArgusApp>,
+) -> impl IntoElement {
+    let prompt = &displayed.prompt;
+    let mut fields = vec![
+        ("目标地址", format!("{}:{}", prompt.host, prompt.port)),
+        ("证书主体", prompt.subject.clone()),
+        ("签发机构", prompt.issuer.clone()),
+        (
+            "允许的域名 / IP（SAN）",
+            if prompt.subject_alt_names.is_empty() {
+                "未提供".to_string()
+            } else {
+                prompt.subject_alt_names.join("\n")
+            },
+        ),
+        (
+            "有效期",
+            format!("{} ～ {}", prompt.not_before, prompt.not_after),
+        ),
+        ("SHA-256 指纹", prompt.fingerprint.clone()),
+    ];
+    if let Some(previous) = &prompt.previous_fingerprint {
+        fields.push(("此前信任的指纹", previous.clone()));
+    }
+    let reasons = prompt
+        .failures
+        .iter()
+        .map(|failure| failure.label())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let has_changed = prompt
+        .previous_fingerprint
+        .as_ref()
+        .is_some_and(|previous| previous != &prompt.fingerprint);
+    let reject = displayed.clone();
+    let once = displayed.clone();
+    let permanent = displayed.clone();
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .rounded_lg()
+        .overflow_hidden()
+        .bg(rgb(theme.content))
+        .border_1()
+        .border_color(rgb(theme.border))
+        .child(dialog_header("确认 RDP 服务器证书", ArgusIcon::Key, theme, cx))
+        .child(div().id("connection-rdp-certificate-dialog-scroll")
+            .debug_selector(|| "connection-rdp-certificate-dialog-scroll".to_string())
+            .flex_1().min_h(px(0.0)).w_full().overflow_y_scroll()
+            .scrollbar_width(px(CONNECTION_FORM_SCROLLBAR_WIDTH))
+            .px_5().pr(px(CONNECTION_FORM_SCROLL_RIGHT_PADDING))
+            .flex().flex_col().gap_3().text_size(px(13.0)).line_height(px(19.0))
+            .text_color(rgb(theme.foreground))
+            .when(has_changed, |this| this.child(div().flex_none().w_full().text_color(rgb(theme.warning))
+                .child("服务器证书与此前信任的指纹不同，请重新核对。")))
+            .child(div().flex_none().w_full().text_color(rgb(theme.warning)).child(
+                if reasons.is_empty() { "请确认以下服务器证书。".to_string() }
+                else { format!("证书校验未通过：\n{reasons}") }))
+            .children(fields.into_iter().map(|(label, value)| {
+                div().flex_none().w_full().flex().flex_col().gap_1()
+                    .child(div().w_full().text_color(rgb(theme.foreground_muted)).child(label))
+                    .child(div().w_full().child(value))
+            }))
+            .child(div().flex_none().w_full().text_color(rgb(theme.foreground_muted))
+                .child("请核对证书信息后选择是否信任。信任仅适用于当前链接、主机端口及这张证书；证书变化时将重新询问。")))
+        .child(div().flex_none().px_5().pt_5().pb(px(MODAL_BOTTOM_PADDING))
+            .flex().flex_col().gap_2()
+            .when_some(displayed.error_message, |this, error| {
+                this.child(div().id("connection-rdp-certificate-error").flex_none().w_full()
+                    .debug_selector(|| "connection-rdp-certificate-error".to_string())
+                    .text_size(px(12.0)).line_height(px(18.0))
+                    .text_color(rgb(theme.error)).child(error))
+            })
+            .child(div().flex().justify_end().gap_2()
+            .child(action_button("connection-rdp-certificate-reject", "拒绝", false, theme, cx, move |app,cx| {
+                app.respond_rdp_certificate_prompt(&reject, RdpCertificateDecision::Reject, cx);
+                cx.notify();
+            }))
+            .child(action_button("connection-rdp-certificate-trust-once", "仅本次信任", false, theme, cx, move |app,cx| {
+                app.respond_rdp_certificate_prompt(&once, RdpCertificateDecision::TrustOnce, cx);
+                cx.notify();
+            }))
+            .child(action_button("connection-rdp-certificate-trust-permanently", "永久信任", true, theme, cx, move |app,cx| {
+                app.respond_rdp_certificate_prompt(&permanent, RdpCertificateDecision::TrustPermanently, cx);
+                cx.notify();
+            }))))
+}
+
 /// 渲染删除连接节点的二次确认弹窗。
 fn render_delete_prompt(
     prompt: ConnectionDeletePromptState,
@@ -3030,6 +3161,7 @@ impl ConnectionCredentialWindow {
             allow_ssh: preferred_protocol == ConnectionLinkKind::Ssh,
             allow_smb: preferred_protocol == ConnectionLinkKind::Smb,
             allow_svn: preferred_protocol == ConnectionLinkKind::Svn,
+            allow_rdp: preferred_protocol == ConnectionLinkKind::Rdp,
             ..ConnectionCredentialFormState::default()
         };
         focus_input_state(&mut form.name_input);
@@ -3065,6 +3197,7 @@ impl ConnectionCredentialWindow {
             allow_ssh: preferred_protocol == ConnectionLinkKind::Ssh,
             allow_smb: preferred_protocol == ConnectionLinkKind::Smb,
             allow_svn: preferred_protocol == ConnectionLinkKind::Svn,
+            allow_rdp: preferred_protocol == ConnectionLinkKind::Rdp,
             ..ConnectionCredentialFormState::default()
         };
         focus_input_state(&mut self.form.name_input);
@@ -3083,6 +3216,7 @@ impl ConnectionCredentialWindow {
         self.form.allow_ssh = credential.supports_protocol(ConnectionLinkKind::Ssh);
         self.form.allow_smb = credential.supports_protocol(ConnectionLinkKind::Smb);
         self.form.allow_svn = credential.supports_protocol(ConnectionLinkKind::Svn);
+        self.form.allow_rdp = credential.supports_protocol(ConnectionLinkKind::Rdp);
         self.form.name_input = TextInputState::from_value(credential.name);
         self.form.username_input = TextInputState::from_value(credential.username);
         self.form.password_input = TextInputState::default();
@@ -3494,7 +3628,7 @@ fn render_credential_window_content(
                             ConnectionCredentialInputTarget::Domain,
                             &form.domain_input,
                             focus_handles.domain.clone(),
-                            "可选，仅 SMB 使用",
+                            "可选，SMB / RDP 使用",
                             false,
                             &theme,
                             &window_entity,
@@ -3537,6 +3671,14 @@ fn render_credential_window_content(
                                             "SVN",
                                             form.allow_svn,
                                             ConnectionLinkKind::Svn,
+                                            &theme,
+                                            &window_entity,
+                                        ))
+                                        .child(render_credential_protocol_chip(
+                                            "connection-credential-protocol-rdp",
+                                            "RDP",
+                                            form.allow_rdp,
+                                            ConnectionLinkKind::Rdp,
                                             &theme,
                                             &window_entity,
                                         )),
@@ -3775,6 +3917,9 @@ fn render_credential_protocol_chip(
                     ConnectionLinkKind::Svn => {
                         window_state.form.allow_svn = !window_state.form.allow_svn
                     }
+                    ConnectionLinkKind::Rdp => {
+                        window_state.form.allow_rdp = !window_state.form.allow_rdp
+                    }
                     ConnectionLinkKind::Git => {}
                 }
                 window_state.form.error_message = None;
@@ -3867,7 +4012,124 @@ fn render_credential_action_button(
 #[cfg(test)]
 mod tests {
     use super::{connection_directory_modal_height, preferred_connection_link_modal_height_for};
+    use crate::app::ArgusApp;
+    use crate::config::ConfigManager;
+    use crate::config::paths::isolated_test_dir;
     use crate::remote::connection::ConnectionLinkKind;
+    use gpui::AppContext as _;
+
+    /// 切换域账号时必须替换域，无域凭据应清空旧域，避免把新密码发送给旧身份。
+    #[gpui::test]
+    fn rdp_and_smb_credential_selection_replaces_and_clears_domain(cx: &mut gpui::TestAppContext) {
+        let app = cx.new(|_| {
+            ArgusApp::new_with_config_manager(ConfigManager::new(
+                isolated_test_dir("rdp-credential-domain").join("settings.toml"),
+            ))
+        });
+        let credential_ids = app.update(cx, |app, _| {
+            [Some("FIRST"), Some("SECOND"), None]
+                .into_iter()
+                .enumerate()
+                .map(|(index, domain)| {
+                    app.config
+                        .connections
+                        .create_credential(
+                            &format!("域账号 {index}"),
+                            &format!("operator-{index}"),
+                            domain.map(str::to_owned),
+                            vec![ConnectionLinkKind::Rdp, ConnectionLinkKind::Smb],
+                            false,
+                            &uuid::Uuid::new_v4().to_string(),
+                        )
+                        .unwrap()
+                })
+                .collect::<Vec<_>>()
+        });
+        for protocol in [ConnectionLinkKind::Rdp, ConnectionLinkKind::Smb] {
+            let modal = app.update(cx, |app, cx| {
+                if protocol == ConnectionLinkKind::Rdp {
+                    app.open_new_rdp_link_dialog(cx);
+                } else {
+                    app.open_new_smb_link_dialog(cx);
+                }
+                app.connection_link_modal.clone().unwrap()
+            });
+            for (index, (credential_id, expected_domain)) in credential_ids
+                .iter()
+                .zip(["FIRST", "SECOND", ""])
+                .enumerate()
+            {
+                modal.update(cx, |modal, cx| {
+                    modal.select_credential(Some(*credential_id), cx);
+                    assert_eq!(modal.form.credential_id, Some(*credential_id));
+                    assert_eq!(modal.form.domain_input.value, expected_domain);
+                    assert_eq!(modal.form.username_input.value, format!("operator-{index}"));
+                    assert!(modal.form.password_input.value.is_empty());
+                });
+            }
+            app.update(cx, |app, _| app.close_connection_link_window());
+        }
+    }
+
+    /// 长证书信息只能滚动正文，拒绝和信任按钮以及保存失败提示始终保持可见。
+    #[gpui::test]
+    fn rdp_certificate_modal_keeps_actions_and_errors_outside_scroll(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::app::{ConnectionDialogState, ConnectionRdpCertificatePromptState};
+        use crate::remote::rdp_certificate::{RdpCertificateFailure, RdpCertificatePrompt};
+
+        let (app, cx) = cx.add_window_view(|_, _| {
+            ArgusApp::new_with_config_manager(ConfigManager::new(
+                isolated_test_dir("rdp-certificate-modal-layout").join("settings.toml"),
+            ))
+        });
+        app.update(cx, |app, cx| {
+            app.connection_dialog = Some(ConnectionDialogState::RdpCertificate(
+                ConnectionRdpCertificatePromptState {
+                    session_id: 1,
+                    prompt: RdpCertificatePrompt {
+                        request_id: uuid::Uuid::new_v4().to_string(),
+                        host: "desktop.example.test".to_string(),
+                        port: 3389,
+                        fingerprint: format!("SHA256:{}", "ab".repeat(32)),
+                        subject: "CN=desktop.example.test".to_string(),
+                        issuer: "CN=测试签发机构".to_string(),
+                        subject_alt_names: (0..30)
+                            .map(|index| format!("desktop-{index}.example.test"))
+                            .collect(),
+                        not_before: "2026-01-01 00:00:00 UTC".to_string(),
+                        not_after: "2027-01-01 00:00:00 UTC".to_string(),
+                        failures: vec![RdpCertificateFailure::UnknownIssuer],
+                        previous_fingerprint: Some(format!("SHA256:{}", "cd".repeat(32))),
+                    },
+                    error_message: Some("证书信任记录保存失败，尚未继续连接".to_string()),
+                },
+            ));
+            cx.notify();
+        });
+        cx.simulate_resize(gpui::size(gpui::px(1400.0), gpui::px(900.0)));
+        let shell = cx
+            .debug_bounds("connection-rdp-certificate-dialog-container-shell")
+            .unwrap();
+        let scroll = cx
+            .debug_bounds("connection-rdp-certificate-dialog-scroll")
+            .unwrap();
+        let error = cx.debug_bounds("connection-rdp-certificate-error").unwrap();
+        assert!(error.top() >= scroll.bottom());
+        for id in [
+            "connection-rdp-certificate-reject",
+            "connection-rdp-certificate-trust-once",
+            "connection-rdp-certificate-trust-permanently",
+        ] {
+            let button = cx.debug_bounds(id).unwrap();
+            assert!(button.top() >= error.bottom());
+            assert_eq!(
+                f32::from(shell.bottom() - button.bottom()),
+                super::MODAL_BOTTOM_PADDING + 1.0
+            );
+        }
+    }
 
     /// 目录弹窗高度应贴合内容：错误行只增加一行高度，底部不再保留固定空白。
     #[test]

@@ -1,8 +1,8 @@
 //! 文件职责：实现链接工作区的树操作、表单校验、输入框编辑和配置持久化。
 //! 创建日期：2026-06-26
-//! 修改日期：2026-07-16
+//! 修改日期：2026-10-29
 //! 作者：Argus 开发团队
-//! 主要功能：处理多协议链接新增编辑、树选择与拖放移动、过滤、删除及会话打开能力。
+//! 主要功能：处理 SSH、SMB、Git、SVN、RDP 链接新增编辑、树选择与拖放移动、过滤、删除及会话打开能力。
 
 use std::ops::Range;
 
@@ -18,8 +18,8 @@ use crate::infra::text_selection::{
 };
 use crate::remote::connection::{
     ConnectionConfig, ConnectionCredentialId, ConnectionDeletedNodeKind, ConnectionLinkConfig,
-    ConnectionLinkKind, ConnectionNodeId, ConnectionTreeRow, GitLinkConfig, SmbLinkConfig,
-    SshLinkConfig, SvnLinkConfig,
+    ConnectionLinkKind, ConnectionNodeId, ConnectionTreeRow, DEFAULT_RDP_PORT, GitLinkConfig,
+    RdpLinkConfig, SmbLinkConfig, SshLinkConfig, SvnLinkConfig,
 };
 use crate::remote::remote_file::RemoteFileBackend;
 use crate::remote::terminal::PendingHostKey;
@@ -145,6 +145,7 @@ impl ArgusApp {
             Some(ConnectionLinkKind::Svn) => {
                 self.open_repository_file_manager_from_link(node_id, RemoteFileBackend::Svn, cx)
             }
+            Some(ConnectionLinkKind::Rdp) => self.open_rdp_session_from_link(node_id, cx),
             None => self.placeholder_notice = "链接配置不完整，无法打开".to_string(),
         }
     }
@@ -306,6 +307,34 @@ impl ArgusApp {
         self.open_or_replace_link_create_modal(form, cx);
     }
 
+    /// 打开新增 RDP 链接模态框，父目录根据当前选中节点推导。
+    pub(crate) fn open_new_rdp_link_dialog(&mut self, cx: &mut Context<Self>) {
+        let parent_id = self
+            .config
+            .connections
+            .parent_for_new_link(self.selected_connection_node_id);
+        let mut form = ConnectionLinkFormState {
+            link_kind: ConnectionLinkKind::Rdp,
+            parent_id,
+            name_input: TextInputState::default(),
+            host_input: TextInputState::default(),
+            url_input: TextInputState::default(),
+            port_input: TextInputState::from_value(DEFAULT_RDP_PORT.to_string()),
+            username_input: TextInputState::default(),
+            credential_id: None,
+            save_as_credential: false,
+            password_input: TextInputState::default(),
+            share_input: TextInputState::default(),
+            initial_dir_input: TextInputState::from_value("/".to_string()),
+            domain_input: TextInputState::default(),
+            private_key_path_input: TextInputState::default(),
+            private_key_passphrase_input: TextInputState::default(),
+            error_message: None,
+        };
+        apply_default_credential(&mut form, &self.config.connections);
+        self.open_or_replace_link_create_modal(form, cx);
+    }
+
     /// 构造 Git/SVN 共用的空仓库链接表单。
     fn new_repository_link_form(&self, link_kind: ConnectionLinkKind) -> ConnectionLinkFormState {
         let mut form = ConnectionLinkFormState {
@@ -349,7 +378,7 @@ impl ArgusApp {
                     cx.notify();
                 }
             });
-            self.placeholder_notice = "新增仓库链接模态框已打开".to_string();
+            self.placeholder_notice = "新增链接模态框已打开".to_string();
             return;
         }
         self.open_connection_link_window_with_form(
@@ -538,6 +567,7 @@ impl ArgusApp {
                 Some(ConnectionLinkKind::Smb) => self.open_edit_smb_link_window(node_id, cx),
                 Some(ConnectionLinkKind::Git) => self.open_edit_git_link_window(node_id, cx),
                 Some(ConnectionLinkKind::Svn) => self.open_edit_svn_link_window(node_id, cx),
+                Some(ConnectionLinkKind::Rdp) => self.open_edit_rdp_link_window(node_id, cx),
                 None => self.placeholder_notice = "链接配置不完整，无法编辑".to_string(),
             }
         } else {
@@ -710,6 +740,37 @@ impl ArgusApp {
         self.open_or_replace_link_edit_modal(link_id, form, cx);
     }
 
+    /// 打开编辑 RDP 链接模态框。
+    fn open_edit_rdp_link_window(&mut self, link_id: ConnectionNodeId, cx: &mut Context<Self>) {
+        let Some(link) = self.config.connections.link(link_id).cloned() else {
+            self.placeholder_notice = "未找到可编辑的 RDP 链接".to_string();
+            return;
+        };
+        let Some(rdp) = link.rdp_config().cloned() else {
+            self.placeholder_notice = "当前链接不是 RDP 链接".to_string();
+            return;
+        };
+        let initial_form = ConnectionLinkFormState {
+            link_kind: ConnectionLinkKind::Rdp,
+            parent_id: link.parent_id,
+            name_input: TextInputState::from_value(link.name),
+            host_input: TextInputState::from_value(rdp.host),
+            url_input: TextInputState::default(),
+            port_input: TextInputState::from_value(rdp.port.to_string()),
+            username_input: TextInputState::from_value(rdp.username),
+            credential_id: rdp.credential_id,
+            save_as_credential: false,
+            password_input: TextInputState::from_value(rdp.password),
+            share_input: TextInputState::default(),
+            initial_dir_input: TextInputState::from_value("/".to_string()),
+            domain_input: TextInputState::from_value(rdp.domain.unwrap_or_default()),
+            private_key_path_input: TextInputState::default(),
+            private_key_passphrase_input: TextInputState::default(),
+            error_message: None,
+        };
+        self.open_or_replace_link_edit_modal(link_id, initial_form, cx);
+    }
+
     /// 复用已存在的链接模态框，或为指定仓库链接创建编辑模态框。
     fn open_or_replace_link_edit_modal(
         &mut self,
@@ -723,7 +784,7 @@ impl ArgusApp {
                 modal_state.replace_form(form.clone(), mode);
                 cx.notify();
             });
-            self.placeholder_notice = "已打开仓库链接编辑模态框".to_string();
+            self.placeholder_notice = "已打开链接编辑模态框".to_string();
             return;
         }
         self.open_connection_link_window_with_form(form, mode, cx);
@@ -762,6 +823,7 @@ impl ArgusApp {
             ConnectionLinkKind::Smb => "SMB",
             ConnectionLinkKind::Git => "Git",
             ConnectionLinkKind::Svn => "SVN",
+            ConnectionLinkKind::Rdp => "RDP",
         };
         self.placeholder_notice = match mode {
             ConnectionLinkWindowMode::Create => format!("请输入 {protocol_label} 链接信息"),
@@ -775,29 +837,41 @@ impl ArgusApp {
 
     /// 关闭当前链接工作区弹窗。
     pub(crate) fn close_connection_dialog(&mut self) {
+        if let Some(ConnectionDialogState::RdpCertificate(prompt)) = self.connection_dialog.clone()
+        {
+            self.reject_rdp_certificate_prompt(&prompt);
+            self.open_next_svn_certificate_prompt();
+            self.open_next_rdp_certificate_prompt();
+            return;
+        }
         if let Some(ConnectionDialogState::SvnCertificate(prompt)) = self.connection_dialog.clone()
         {
             self.respond_svn_certificate_prompt(
                 prompt,
                 crate::remote::svn_certificate::SvnCertificateDecision::Reject,
             );
+            self.open_next_rdp_certificate_prompt();
             return;
         }
         if let Some(ConnectionDialogState::ConfirmHostKey(prompt)) = self.connection_dialog.clone()
         {
             self.reject_connection_host_key_prompt(prompt);
+            self.open_next_rdp_certificate_prompt();
             return;
         }
         self.connection_dialog = None;
         self.placeholder_notice = "已关闭链接弹窗".to_string();
         self.open_next_svn_certificate_prompt();
+        self.open_next_rdp_certificate_prompt();
     }
 
     /// 提交当前链接工作区弹窗。
     pub(crate) fn submit_connection_dialog(&mut self) {
         match self.connection_dialog.clone() {
             // 证书信任必须明确点击相应按钮，避免 Enter 在意外弹出的确认框中授权。
-            Some(ConnectionDialogState::SvnCertificate(_)) => {}
+            Some(
+                ConnectionDialogState::SvnCertificate(_) | ConnectionDialogState::RdpCertificate(_),
+            ) => {}
             Some(ConnectionDialogState::ConfirmHostKey(prompt)) => {
                 self.confirm_connection_host_key_prompt(prompt)
             }
@@ -989,6 +1063,7 @@ impl ArgusApp {
             ConnectionLinkKind::Smb => self.create_smb_link_from_form(form),
             ConnectionLinkKind::Git => self.create_git_link_from_form(form),
             ConnectionLinkKind::Svn => self.create_svn_link_from_form(form),
+            ConnectionLinkKind::Rdp => self.create_rdp_link_from_form(form),
         }
     }
 
@@ -1155,6 +1230,37 @@ impl ArgusApp {
         }
     }
 
+    /// 校验并创建 RDP 远程桌面链接。
+    pub(crate) fn create_rdp_link_from_form(
+        &mut self,
+        form: ConnectionLinkFormState,
+    ) -> Result<ConnectionNodeId, String> {
+        let rdp = rdp_config_from_form(&form).inspect_err(|message| {
+            self.placeholder_notice = message.clone();
+        })?;
+        let previous_connections = self.config.connections.clone();
+        let previous_selection = self.selected_connection_node_id;
+        let link_id = self
+            .config
+            .connections
+            .add_rdp_link(form.parent_id, &form.name_input.value, rdp)
+            .map_err(|error| {
+                let message = error.to_string();
+                self.placeholder_notice = message.clone();
+                message
+            })?;
+        if let Err(message) = share_link_password_as_credential(self, &form, link_id) {
+            self.config.connections = previous_connections;
+            self.selected_connection_node_id = previous_selection;
+            self.placeholder_notice = message.clone();
+            return Err(message);
+        }
+        self.selected_connection_node_id = Some(link_id);
+        self.placeholder_notice = "已新增 RDP 链接".to_string();
+        self.persist_connection_form_change_or_rollback(previous_connections, previous_selection)?;
+        Ok(link_id)
+    }
+
     /// 校验并更新 SSH 链接名称和连接参数。
     pub(crate) fn update_connection_link_from_form(
         &mut self,
@@ -1166,7 +1272,51 @@ impl ArgusApp {
             ConnectionLinkKind::Smb => self.update_smb_link_from_form(link_id, form),
             ConnectionLinkKind::Git => self.update_git_link_from_form(link_id, form),
             ConnectionLinkKind::Svn => self.update_svn_link_from_form(link_id, form),
+            ConnectionLinkKind::Rdp => self.update_rdp_link_from_form(link_id, form),
         }
+    }
+
+    /// 校验并更新 RDP 链接名称和连接参数。
+    pub(crate) fn update_rdp_link_from_form(
+        &mut self,
+        link_id: ConnectionNodeId,
+        form: ConnectionLinkFormState,
+    ) -> Result<(), String> {
+        let existing_desktop = self
+            .config
+            .connections
+            .link(link_id)
+            .and_then(|link| link.rdp_config())
+            .map(|rdp| (rdp.desktop_width, rdp.desktop_height));
+        let mut rdp = rdp_config_from_form(&form).inspect_err(|message| {
+            self.placeholder_notice = message.clone();
+        })?;
+        // 当前表单没有桌面尺寸输入项；编辑其他字段时保留配置中已有的自定义尺寸。
+        if let Some((width, height)) = existing_desktop {
+            rdp.desktop_width = width;
+            rdp.desktop_height = height;
+        }
+        let previous_connections = self.config.connections.clone();
+        let previous_selection = self.selected_connection_node_id;
+        self.config
+            .connections
+            .update_rdp_link(link_id, &form.name_input.value, rdp)
+            .map_err(|error| error.to_string())?;
+        self.move_link_to_form_parent_or_rollback(
+            link_id,
+            form.parent_id,
+            previous_connections.clone(),
+            previous_selection,
+        )?;
+        if let Err(message) = share_link_password_as_credential(self, &form, link_id) {
+            self.config.connections = previous_connections;
+            self.selected_connection_node_id = previous_selection;
+            self.placeholder_notice = message.clone();
+            return Err(message);
+        }
+        self.selected_connection_node_id = Some(link_id);
+        self.placeholder_notice = "已更新 RDP 链接".to_string();
+        self.persist_connection_form_change_or_rollback(previous_connections, previous_selection)
     }
 
     /// 校验并更新 SSH 链接名称和连接参数。
@@ -1390,7 +1540,7 @@ impl ArgusApp {
         Ok(())
     }
 
-    /// 请求删除链接目录或 SSH 链接；删除前必须进入二次确认。
+    /// 请求删除链接目录或协议链接；删除前必须进入二次确认。
     pub(crate) fn request_delete_connection_node(&mut self, node_id: ConnectionNodeId) {
         if let Some(directory) = self.config.connections.directory(node_id) {
             if !self.config.connections.is_directory_empty(node_id) {
@@ -1418,6 +1568,7 @@ impl ArgusApp {
                 Some(ConnectionLinkKind::Smb) => "SMB",
                 Some(ConnectionLinkKind::Git) => "Git",
                 Some(ConnectionLinkKind::Svn) => "SVN",
+                Some(ConnectionLinkKind::Rdp) => "RDP",
                 None => "远程",
             };
             self.connection_dialog = Some(ConnectionDialogState::ConfirmDelete(
@@ -1434,7 +1585,7 @@ impl ArgusApp {
         self.placeholder_notice = "未找到可删除的连接节点".to_string();
     }
 
-    /// 确认删除链接目录或 SSH 链接；目录只能在没有子节点时删除。
+    /// 确认删除链接目录或协议链接；目录只能在没有子节点时删除。
     pub(crate) fn confirm_delete_connection_node(&mut self, node_id: ConnectionNodeId) {
         self.delete_connection_node(node_id);
         self.connection_dialog = None;
@@ -1490,6 +1641,14 @@ impl ArgusApp {
                 }
                 self.persist_config_or_report();
                 self.placeholder_notice = "已删除 SVN 链接".to_string();
+            }
+            Ok(ConnectionDeletedNodeKind::RdpLink) => {
+                self.close_rdp_sessions_for_link(node_id);
+                if self.selected_connection_node_id == Some(node_id) {
+                    self.selected_connection_node_id = fallback_selection;
+                }
+                self.persist_config_or_report();
+                self.placeholder_notice = "已删除 RDP 链接".to_string();
             }
             Ok(ConnectionDeletedNodeKind::UnknownLink) => {
                 if self.selected_connection_node_id == Some(node_id) {
@@ -1621,11 +1780,37 @@ fn apply_default_credential(form: &mut ConnectionLinkFormState, connections: &Co
     };
     form.credential_id = Some(credential.id);
     form.username_input = TextInputState::from_value(credential.username.clone());
-    if form.link_kind == ConnectionLinkKind::Smb {
+    if matches!(
+        form.link_kind,
+        ConnectionLinkKind::Smb | ConnectionLinkKind::Rdp
+    ) {
         form.domain_input =
             TextInputState::from_value(credential.domain.clone().unwrap_or_default());
     }
     form.password_input = TextInputState::default();
+}
+
+/// 从通用链接表单提取 RDP 配置，协议校验由领域模型统一执行。
+fn rdp_config_from_form(form: &ConnectionLinkFormState) -> Result<RdpLinkConfig, String> {
+    let port = form
+        .port_input
+        .value
+        .trim()
+        .parse::<u16>()
+        .map_err(|_| "端口必须在 1 到 65535 之间".to_string())?;
+    RdpLinkConfig {
+        host: form.host_input.value.clone(),
+        port,
+        username: form.username_input.value.clone(),
+        domain: optional_form_text(&form.domain_input.value),
+        password: form.password_input.value.clone(),
+        credential_id: form.credential_id,
+        desktop_width: None,
+        desktop_height: None,
+        trusted_certificate: None,
+    }
+    .normalized_for_save()
+    .map_err(|error| error.to_string())
 }
 
 /// 从新增 SSH 链接表单构造 SSH 配置。
@@ -1675,6 +1860,9 @@ fn credential_form_protocols(form: &ConnectionCredentialFormState) -> Vec<Connec
     if form.allow_svn {
         protocols.push(ConnectionLinkKind::Svn);
     }
+    if form.allow_rdp {
+        protocols.push(ConnectionLinkKind::Rdp);
+    }
     protocols
 }
 
@@ -1695,9 +1883,12 @@ fn share_link_password_as_credential(
         return Err("保存为共用凭据前请先输入密码".to_string());
     }
     let username = form.username_input.value.trim();
-    let domain = (form.link_kind == ConnectionLinkKind::Smb)
-        .then(|| optional_form_text(&form.domain_input.value))
-        .flatten();
+    let domain = matches!(
+        form.link_kind,
+        ConnectionLinkKind::Smb | ConnectionLinkKind::Rdp
+    )
+    .then(|| optional_form_text(&form.domain_input.value))
+    .flatten();
     // 已存在同协议、同用户名、同域且密码相同的凭据时直接复用，避免每次保存都产生副本。
     let existing = app
         .config

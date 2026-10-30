@@ -1,6 +1,6 @@
 //! 文件职责：定义来源树使用的 Material Icon Theme 彩色图标子集与名称解析规则。
 //! 创建日期：2026-10-28
-//! 修改日期：2026-10-28
+//! 修改日期：2026-10-29
 //! 作者：Argus 开发团队
 //! 主要功能：按文件名/扩展名选择 Material Icon Theme 图标，并以彩色 PNG 渲染。
 
@@ -183,6 +183,11 @@ pub(crate) fn git_icon() -> &'static MaterialIcon {
 /// 返回 SVN 链接图标；Material Icon Theme 没有 SVN 专用图标，使用版本历史图。
 pub(crate) fn svn_icon() -> &'static MaterialIcon {
     icon("changelog")
+}
+
+/// 返回 RDP 链接图标；当前图标集没有桌面图标，复用终端图。
+pub(crate) fn rdp_icon() -> &'static MaterialIcon {
+    icon("console")
 }
 
 /// 解析文件图标：精确文件名 → 压缩包/日志特判 → 最长扩展名 → 默认 file。

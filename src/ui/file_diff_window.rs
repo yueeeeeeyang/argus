@@ -20,7 +20,7 @@ use crate::fonts::ARGUS_LOG_FONT_FAMILY;
 use crate::platform::custom_titlebar;
 use crate::remote::remote_file::FilePreviewContent;
 use crate::theme::AppTheme;
-use crate::ui::components::scrollbar::{render_list_vertical_scrollbar, scroll_area_hover_handler};
+use crate::ui::components::scrollbar::{ListScrollbarState, render_list_vertical_scrollbar};
 use crate::ui::custom_title_bar::{TITLE_BAR_HEIGHT, platform_window_controls};
 
 /// diff 窗口默认宽度；并排双栏需要比统一 diff 更宽的阅读区域。
@@ -55,6 +55,9 @@ const FILE_DIFF_CELL_HORIZONTAL_PADDING: f32 = 6.0;
 const FILE_DIFF_COLUMN_HEADER_HEIGHT: f32 = 30.0;
 /// 增删行背景透明度。
 const FILE_DIFF_CHANGED_BACKGROUND_ALPHA: u32 = 0x24;
+
+#[cfg(test)]
+mod scrollbar_tests;
 
 /// 一条参与并排展示的文件行。
 #[derive(Clone, Debug)]
@@ -122,6 +125,7 @@ pub(crate) struct FileDiffWindow {
     notices: Arc<Vec<String>>,
     line_number_width: Pixels,
     list_state: ListState,
+    scrollbar_state: ListScrollbarState,
     _app_observer: Subscription,
 }
 
@@ -161,6 +165,7 @@ impl FileDiffWindow {
             notices: Arc::new(content.notices),
             line_number_width,
             list_state: ListState::new(row_count, ListAlignment::Top, px(400.0)),
+            scrollbar_state: ListScrollbarState::default(),
             _app_observer,
         }
     }
@@ -259,7 +264,7 @@ impl Render for FileDiffWindow {
                     .flex_1()
                     .min_h(px(0.0))
                     .overflow_hidden()
-                    .on_hover(scroll_area_hover_handler("file-diff-scroll".to_string()))
+                    .on_hover(self.scrollbar_state.hover_handler())
                     .child(
                         list(self.list_state.clone(), {
                             let rows = rows.clone();
@@ -273,7 +278,7 @@ impl Render for FileDiffWindow {
                     )
                     .children(render_list_vertical_scrollbar(
                         self.list_state.clone(),
-                        "file-diff-scroll",
+                        self.scrollbar_state.clone(),
                         "file-diff-scrollbar",
                         &theme,
                     )),
@@ -876,16 +881,12 @@ mod render_tests {
             .expect("应存在 diff 滚动区域");
         cx.simulate_mouse_move(scroll_area.center(), None, Modifiers::default());
         toggle_window_width(cx);
-        assert!(crate::ui::components::scrollbar::scrollbar_hovered(
-            "file-diff-scroll"
-        ));
+        assert!(view.read_with(cx, |view, _| view.scrollbar_state.is_hovered()));
         let thumb = cx
             .debug_bounds("file-diff-scrollbar")
             .expect("悬停时应显示纵向滚动条");
 
-        let before = view.read_with(cx, |view, _| {
-            view.list_state.scroll_px_offset_for_scrollbar()
-        });
+        let before = view.read_with(cx, |view, _| view.list_state.logical_scroll_top().item_ix);
         cx.simulate_mouse_down(thumb.center(), MouseButton::Left, Modifiers::default());
         cx.simulate_mouse_move(
             point(thumb.center().x, scroll_area.bottom() - px(8.0)),
@@ -897,9 +898,7 @@ mod render_tests {
             MouseButton::Left,
             Modifiers::default(),
         );
-        let after = view.read_with(cx, |view, _| {
-            view.list_state.scroll_px_offset_for_scrollbar()
-        });
+        let after = view.read_with(cx, |view, _| view.list_state.logical_scroll_top().item_ix);
         assert_ne!(before, after, "拖拽滚动条应改变列表滚动位置");
 
         cx.simulate_mouse_move(
@@ -908,9 +907,7 @@ mod render_tests {
             Modifiers::default(),
         );
         toggle_window_width(cx);
-        assert!(!crate::ui::components::scrollbar::scrollbar_hovered(
-            "file-diff-scroll"
-        ));
+        assert!(!view.read_with(cx, |view, _| view.scrollbar_state.is_hovered()));
     }
 
     /// 通过一像素窗口尺寸变化强制完成一次布局和绘制。

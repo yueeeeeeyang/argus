@@ -1,6 +1,6 @@
 //! 文件职责：维护日志阅读区的文本选择、复制和分页滚动行为。
 //! 创建日期：2026-06-11
-//! 修改日期：2026-10-01
+//! 修改日期：2026-10-29
 //! 作者：Argus 开发团队
 //! 主要功能：将日志正文鼠标选择、键盘复制、只读粘贴提示和大日志滚动从主应用状态中拆分出来。
 
@@ -114,6 +114,7 @@ impl ArgusApp {
                 | TabKind::RuntimeAnalysis { .. }
                 | TabKind::SshTerminal { .. }
                 | TabKind::RemoteFileManager { .. }
+                | TabKind::RdpSession { .. }
                 | TabKind::Assistant { .. } => None,
             }
         })?;

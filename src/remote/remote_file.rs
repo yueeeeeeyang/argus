@@ -1976,6 +1976,7 @@ mod tests {
             smb: None,
             git: None,
             svn: None,
+            rdp: None,
         };
         for (backend, expected) in [
             (RemoteFileBackend::Sftp, "SFTP - 测试链接"),

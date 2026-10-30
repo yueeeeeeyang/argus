@@ -1,6 +1,6 @@
 //! 文件职责：渲染自定义标题栏中的日志标签区域。
 //! 创建日期：2026-06-09
-//! 修改日期：2026-10-28
+//! 修改日期：2026-10-29
 //! 作者：Argus 开发团队
 //! 主要功能：展示可切换标签、右键菜单和多标签溢出下拉入口。
 
@@ -31,8 +31,8 @@ const TAB_BOTTOM_INSET: f32 = 8.0;
 const TAB_GAP: f32 = 6.0;
 /// 标签块圆角半径（像素）。
 const TAB_BLOCK_RADIUS: f32 = 6.0;
-/// 少量混入前景色，让激活页签在深色下提亮、浅色下加深，同时保留主题原有色调。
-const TAB_ACTIVE_FOREGROUND_RATIO: f32 = 0.08;
+/// 用少量主题前景色强调激活页签，兼顾深浅主题的文字对比度与低饱和度外观。
+const TAB_ACTIVE_FOREGROUND_RATIO: f32 = 0.12;
 /// 普通标签最小宽度；短标题标签在空间充足时可保持紧凑。
 const TAB_MIN_WIDTH: f32 = 72.0;
 /// 极窄窗口下的兜底宽度，优先保证不突破可视区域。
@@ -276,6 +276,11 @@ fn is_tab_loading(app: &ArgusApp, kind: &TabKind) -> bool {
             .is_some_and(|state| {
                 matches!(state.task_state, RuntimeAnalysisTaskState::Loading { .. })
             }),
+        TabKind::RdpSession { session_id } => {
+            app.rdp_sessions.get(session_id).is_some_and(|session| {
+                session.status == crate::remote::rdp::RdpSessionStatus::Connecting
+            })
+        }
         TabKind::Empty
         | TabKind::SshTerminal { .. }
         | TabKind::RemoteFileManager { .. }
@@ -343,10 +348,7 @@ fn render_tab(
     let should_show_close = is_active || is_hovered;
     // 标签统一为标题栏内的灰色矩形块，与下方内容玻璃板之间留出窗口背景色间距。
     let background = if is_active {
-        rgb(theme.current_line).blend(gpui::Rgba {
-            a: TAB_ACTIVE_FOREGROUND_RATIO,
-            ..rgb(theme.foreground)
-        })
+        active_tab_background(theme)
     } else if is_hovered {
         rgb(theme.status_bar)
     } else {
@@ -439,6 +441,13 @@ fn render_tab(
                 cx.notify();
             }
         }))
+}
+
+/// 激活背景从当前主题推导，避免浅色主题出现深色底与深色文字。
+fn active_tab_background(theme: &AppTheme) -> gpui::Rgba {
+    let mut foreground = rgb(theme.foreground);
+    foreground.a = TAB_ACTIVE_FOREGROUND_RATIO;
+    rgb(theme.title_bar).blend(foreground)
 }
 
 /// 渲染固定宽度的关闭按钮槽；按钮显隐不改变标签整体宽度。
@@ -565,6 +574,43 @@ mod tests {
     use gpui::{Modifiers, MouseDownEvent, MouseUpEvent, TestAppContext, point, px};
 
     use super::*;
+
+    /// 深浅主题的激活页签都应保持可读，并与普通页签形成可见但柔和的区分。
+    #[test]
+    fn active_tab_background_preserves_theme_contrast_and_distinction() {
+        fn luminance(color: gpui::Rgba) -> f32 {
+            let linear = |channel: f32| {
+                if channel <= 0.04045 {
+                    channel / 12.92
+                } else {
+                    ((channel + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b)
+        }
+        for theme in [
+            crate::theme::ThemeManager::builtin_dark_theme(),
+            crate::theme::ThemeManager::builtin_light_theme(),
+        ] {
+            let background = active_tab_background(&theme);
+            let foreground = rgb(theme.foreground);
+            let title_bar = rgb(theme.title_bar);
+            let background_luminance = luminance(background);
+            let foreground_luminance = luminance(foreground);
+            let contrast = (background_luminance.max(foreground_luminance) + 0.05)
+                / (background_luminance.min(foreground_luminance) + 0.05);
+            assert!(contrast >= 4.5, "激活页签文字对比度不足：{contrast}");
+            let distinction = (background.r - title_bar.r)
+                .abs()
+                .max((background.g - title_bar.g).abs())
+                .max((background.b - title_bar.b).abs());
+            assert!((16.0 / 255.0..=40.0 / 255.0).contains(&distinction));
+            match theme.mode {
+                crate::theme::ThemeMode::Dark => assert!(background_luminance < 0.1),
+                crate::theme::ThemeMode::Light => assert!(background_luminance > 0.6),
+            }
+        }
+    }
 
     /// 构造使用 `.argus_test` 独立目录的应用状态，避免视觉测试污染真实设置文件。
     fn visual_test_app() -> ArgusApp {

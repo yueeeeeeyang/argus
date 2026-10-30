@@ -170,6 +170,8 @@ pub(crate) enum MenuAction {
     NewGitConnectionLink,
     /// 打开新增 SVN 链接窗口。
     NewSvnConnectionLink,
+    /// 打开新增 RDP 远程桌面链接窗口。
+    NewRdpConnectionLink,
     /// 从 SSH 终端打开 SFTP 文件管理标签页。
     OpenSftpFileManager {
         /// 终端会话 ID。
@@ -259,6 +261,7 @@ impl MenuAction {
             Self::NewSmbConnectionLink => "new-smb-connection-link".to_string(),
             Self::NewGitConnectionLink => "new-git-connection-link".to_string(),
             Self::NewSvnConnectionLink => "new-svn-connection-link".to_string(),
+            Self::NewRdpConnectionLink => "new-rdp-connection-link".to_string(),
             Self::OpenSftpFileManager {
                 terminal_session_id,
             } => format!("open-remote-file-manager-{terminal_session_id}"),

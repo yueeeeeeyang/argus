@@ -214,6 +214,8 @@ impl ArgusApp {
                             .with_icon(ArgusIcon::GitBranch),
                         MenuEntry::new("新建 SVN 链接", MenuAction::NewSvnConnectionLink)
                             .with_icon(ArgusIcon::History),
+                        MenuEntry::new("新建 RDP 链接", MenuAction::NewRdpConnectionLink)
+                            .with_icon(ArgusIcon::Desktop),
                         MenuEntry::new("编辑目录", MenuAction::EditConnectionNode { node_id })
                             .with_icon(ArgusIcon::Rename),
                         MenuEntry::new("删除目录", MenuAction::DeleteConnectionNode { node_id })
@@ -256,6 +258,8 @@ impl ArgusApp {
                     .with_icon(ArgusIcon::GitBranch),
                 MenuEntry::new("新建 SVN 链接", MenuAction::NewSvnConnectionLink)
                     .with_icon(ArgusIcon::History),
+                MenuEntry::new("新建 RDP 链接", MenuAction::NewRdpConnectionLink)
+                    .with_icon(ArgusIcon::Desktop),
             ],
             ActiveMenuKind::TerminalContext { session_id } => {
                 let mut entries = Vec::new();
@@ -386,7 +390,8 @@ impl ArgusApp {
             MenuAction::NewSshConnectionLink
             | MenuAction::NewSmbConnectionLink
             | MenuAction::NewGitConnectionLink
-            | MenuAction::NewSvnConnectionLink => {
+            | MenuAction::NewSvnConnectionLink
+            | MenuAction::NewRdpConnectionLink => {
                 self.placeholder_notice = "新增链接需要从界面菜单触发".to_string();
             }
             MenuAction::OpenSftpFileManager { .. } => {
@@ -518,6 +523,10 @@ impl ArgusApp {
             }
             MenuAction::NewSvnConnectionLink => {
                 self.open_new_svn_link_dialog(cx);
+                self.close_active_menu();
+            }
+            MenuAction::NewRdpConnectionLink => {
+                self.open_new_rdp_link_dialog(cx);
                 self.close_active_menu();
             }
             MenuAction::OpenSftpFileManager {

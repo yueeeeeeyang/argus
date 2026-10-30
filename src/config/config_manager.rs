@@ -1,6 +1,6 @@
 //! 文件职责：提供应用配置读写管理入口。
 //! 创建日期：2026-06-09
-//! 修改日期：2026-10-27
+//! 修改日期：2026-10-29
 //! 作者：Argus 开发团队
 //! 主要功能：从 `~/.argus/settings.toml` 读取设置，并以原子写入方式持久化用户修改。
 
@@ -371,6 +371,7 @@ fn secret_slot_label(slot: ConnectionSecretSlot) -> &'static str {
         ConnectionSecretSlot::GitKeyPassphrase => "Git 私钥口令",
         ConnectionSecretSlot::SvnPassword => "SVN 密码",
         ConnectionSecretSlot::SvnKeyPassphrase => "SVN 私钥口令",
+        ConnectionSecretSlot::RdpPassword => "RDP 密码",
     }
 }
 
@@ -681,6 +682,7 @@ password = "legacy-smb-password"
             smb: None,
             git: None,
             svn: None,
+            rdp: None,
         };
         link.set_secret_slot(
             crate::remote::connection::ConnectionSecretSlot::SshPassword,
@@ -1072,6 +1074,7 @@ private_key_passphrase = " phrase "
                         smb: None,
                         git: None,
                         svn: None,
+                        rdp: None,
                     },
                     ConnectionLinkConfig {
                         id: 3,
@@ -1090,6 +1093,7 @@ private_key_passphrase = " phrase "
                         }),
                         git: None,
                         svn: None,
+                        rdp: None,
                     },
                 ],
                 trusted_hosts: vec![TrustedHostKeyConfig {

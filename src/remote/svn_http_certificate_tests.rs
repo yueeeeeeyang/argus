@@ -134,6 +134,8 @@ impl Drop for TestSvnHttpsServer {
 
 /// 完整握手之前不读取 HTTP，未知证书被拒绝时应仅收到 TLS alert。
 fn serve_connection(mut socket: TcpStream, config: Arc<ServerConfig>) -> Result<ServerObservation> {
+    // Darwin 的 accept 会继承监听端的非阻塞标志，阻塞握手需要先恢复模式才适用读写超时。
+    socket.set_nonblocking(false)?;
     socket.set_read_timeout(Some(TEST_SOCKET_TIMEOUT))?;
     socket.set_write_timeout(Some(TEST_SOCKET_TIMEOUT))?;
     let mut connection = ServerConnection::new(config)?;
@@ -186,8 +188,10 @@ fn serve_connection(mut socket: TcpStream, config: Arc<ServerConfig>) -> Result<
     let response = match method.as_str() {
         "OPTIONS" => "HTTP/1.1 200 OK\r\nSVN-Youngest-Rev: 42\r\nSVN-Repository-Root: /repo\r\nSVN-Rev-Root-Stub: /repo/!svn/rvr\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
         "PROPFIND" => {
+            // Depth=1 必须同时包含目标目录自身，客户端才能正确排除该资源并返回直接子项。
             let body = r#"<?xml version="1.0" encoding="utf-8"?>
 <D:multistatus xmlns:D="DAV:">
+<D:response><D:href>/repo/!svn/rvr/42/</D:href><D:propstat><D:prop><D:displayname>repo</D:displayname><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
 <D:response><D:href>/repo/!svn/rvr/42/hello.txt</D:href><D:propstat><D:prop><D:displayname>hello.txt</D:displayname><D:resourcetype/><D:getcontentlength>6</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
 </D:multistatus>"#;
             format!("HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
@@ -265,8 +269,10 @@ fn https_certificate_approval_retries_discovery_and_reads_directory() {
             )?;
             assert_eq!(session.latest_revision()?, 42);
             let entries = session.list_directory("", 42)?;
-            assert_eq!(entries.len(), 1);
+            assert_eq!(entries.len(), 1, "目录根自身不应作为条目返回");
             assert_eq!(entries[0].name, "hello.txt");
+            assert_eq!(entries[0].kind, RemoteFileEntryKind::RegularFile);
+            assert_eq!(entries[0].size, Some(6));
             Ok::<_, anyhow::Error>(())
         })();
         result_sender.send(result).expect("测试结果通道应保持打开");

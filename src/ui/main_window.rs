@@ -167,11 +167,13 @@ pub(crate) fn render(
         app.has_registered_workspace_close_guard = true;
     }
     let input_focus_handles = app.ensure_input_focus_handles(cx);
+    app.open_next_rdp_certificate_prompt();
+    app.update_rdp_view_lifecycle(window, cx);
     let root_focus_for_track = input_focus_handles.root.clone();
     let root_focus_for_click = input_focus_handles.root.clone();
     if matches!(
         app.connection_dialog,
-        Some(ConnectionDialogState::SvnCertificate(_))
+        Some(ConnectionDialogState::SvnCertificate(_) | ConnectionDialogState::RdpCertificate(_))
     ) {
         // 弹窗可能在没有键盘焦点时异步出现，主动接管焦点使 Escape 始终能拒绝。
         root_focus_for_track.focus(window);
@@ -192,7 +194,10 @@ pub(crate) fn render(
         .capture_key_down(cx.listener(|app, event: &KeyDownEvent, _, cx| {
             if matches!(
                 app.connection_dialog,
-                Some(ConnectionDialogState::SvnCertificate(_))
+                Some(
+                    ConnectionDialogState::SvnCertificate(_)
+                        | ConnectionDialogState::RdpCertificate(_)
+                )
             ) {
                 // 证书弹出时输入焦点可能仍在后方页面；先拦截，避免 Enter 或后台输入触发授权。
                 cx.stop_propagation();

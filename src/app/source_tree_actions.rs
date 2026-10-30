@@ -1,6 +1,6 @@
 //! 文件职责：提取来源树选择、展开折叠、完整加载回填和按节点密码重试等方法到独立子模块。
 //! 创建日期：2026-07-08
-//! 修改日期：2026-10-28
+//! 修改日期：2026-10-29
 //! 作者：Argus 开发团队
 //! 主要功能：维护来源树语义状态、整树替换式加载回填、加密压缩包子树重试和单文件另存为。
 
@@ -399,7 +399,9 @@ impl ArgusApp {
             .filter(|tab| {
                 matches!(
                     tab.kind,
-                    TabKind::SshTerminal { .. } | TabKind::RemoteFileManager { .. }
+                    TabKind::SshTerminal { .. }
+                        | TabKind::RemoteFileManager { .. }
+                        | TabKind::RdpSession { .. }
                 )
             })
             .cloned()

@@ -6,7 +6,7 @@
 
 [package]
 name = "argus"
-version = "1.4.3"
+version = "1.4.5"
 edition = "2024"
 publish = false
 description = "Argus 高性能日志查看与分析桌面客户端"
@@ -32,6 +32,12 @@ futures = "0.3.34"
 # GPUI 0.2.2 在 macOS 默认会调用完整 Xcode 的 metal 工具预编译 shader。
 # 当前开发环境只有 Command Line Tools，因此启用 runtime_shaders 让 cargo check 可在本机完成。
 gpui = { version = "0.2.2", features = ["runtime_shaders"] }
+# RDP 远程桌面使用纯 Rust IronRDP；固定提交以取得已升级 picky/aes-gcm 的客户端依赖。
+ironrdp = { git = "https://github.com/Devolutions/IronRDP", rev = "a28a57e4f1989ac16bb3d9d9296f1a7bb85147b0", default-features = false, features = ["client", "connector", "core", "input", "pdu", "session", "rustls"] }
+# 把 IronRDP 的 BGRA 帧转换为 GPUI RenderImage。
+image = { version = "0.25.10", default-features = false }
+# IronRDP FastPath 输入事件要求 SmallVec 容器；与 GPUI 共用同一版本。
+smallvec = "1.16.4"
 # 采集操作系统随机盐，配合机器标识派生本地回落密钥；代码中不保存任何密钥常量。
 getrandom = "0.4.3"
 hex = "0.4.3"

@@ -20,6 +20,9 @@ pub(crate) fn render_content_body(
         TabKind::RemoteFileManager { session_id } => {
             remote_file_manager_view::render(app, session_id, cx).into_any_element()
         }
+        TabKind::RdpSession { session_id } => {
+            rdp_session_view::render(app, session_id, window, cx).into_any_element()
+        }
         TabKind::Assistant { session_id } => app
             .assistant_tab(session_id)
             .map(|tab| tab.into_any_element())
@@ -42,8 +45,8 @@ pub(crate) fn render_content_body(
         }
         TabKind::Empty if app.workspace == crate::app::Workspace::Connections => {
             render_empty_state(
-                "请选择 SSH 链接",
-                "左侧链接目录树中选择 SSH 链接后会在此处打开终端。",
+                "请选择远程链接",
+                "左侧链接目录树中选择 SSH 链接会打开终端，RDP 链接会打开远程桌面。",
                 app,
                 theme,
             )

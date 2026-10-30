@@ -21,6 +21,7 @@ pub(crate) mod jstack_thread_detail_window;
 pub(crate) mod log_content_view;
 pub(crate) mod log_search_dialog;
 pub(crate) mod main_window;
+pub(crate) mod rdp_session_view;
 pub(crate) mod remote_file_dialog;
 pub(crate) mod remote_file_manager_view;
 pub(crate) mod runtime_analysis_view;

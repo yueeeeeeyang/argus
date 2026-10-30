@@ -645,14 +645,14 @@ fn terminal_paste_sends_clipboard_with_normalized_newlines(cx: &mut gpui::TestAp
     });
 }
 
-/// 验证新增链接菜单同时展示 SSH、SMB、Git 和 SVN 四种协议入口。
+/// 验证新增链接菜单同时展示 SSH、SMB、Git、SVN 和 RDP 五种协议入口。
 #[test]
-fn connection_link_create_menu_shows_four_protocols() {
+fn connection_link_create_menu_shows_five_protocols() {
     let mut app = test_app();
     app.open_connection_link_create_menu(gpui::point(gpui::px(1.0), gpui::px(1.0)));
 
     let entries = app.active_menu_entries();
-    assert_eq!(entries.len(), 4);
+    assert_eq!(entries.len(), 5);
     assert!(entries.iter().all(|entry| entry.icon.is_some()));
     let actions = entries
         .into_iter()
@@ -662,9 +662,10 @@ fn connection_link_create_menu_shows_four_protocols() {
     assert!(actions.contains(&MenuAction::NewSmbConnectionLink));
     assert!(actions.contains(&MenuAction::NewGitConnectionLink));
     assert!(actions.contains(&MenuAction::NewSvnConnectionLink));
+    assert!(actions.contains(&MenuAction::NewRdpConnectionLink));
 }
 
-/// 验证目录右键菜单提供四种协议的新建入口以及编辑、删除目录动作。
+/// 验证目录右键菜单提供五种协议的新建入口以及编辑、删除目录动作。
 #[test]
 fn connection_tree_directory_menu_shows_create_entries() {
     let mut app = test_app();
@@ -691,6 +692,7 @@ fn connection_tree_directory_menu_shows_create_entries() {
     assert!(actions.contains(&MenuAction::NewSmbConnectionLink));
     assert!(actions.contains(&MenuAction::NewGitConnectionLink));
     assert!(actions.contains(&MenuAction::NewSvnConnectionLink));
+    assert!(actions.contains(&MenuAction::NewRdpConnectionLink));
     assert!(actions.contains(&MenuAction::EditConnectionNode {
         node_id: directory_id
     }));
@@ -868,7 +870,7 @@ fn connection_tree_blank_context_menu_creates_link_at_root(cx: &mut gpui::TestAp
 
         app.open_connection_blank_context_menu(gpui::point(gpui::px(1.0), gpui::px(1.0)));
         assert_eq!(app.selected_connection_node_id, None);
-        assert_eq!(app.active_menu_entries().len(), 4);
+        assert_eq!(app.active_menu_entries().len(), 5);
 
         app.handle_menu_action_with_context(MenuAction::NewSshConnectionLink, None, app_cx);
         let modal = app

@@ -100,6 +100,11 @@ pub(crate) enum TabKind {
         /// 远程文件会话 ID，用于从应用状态表中读取远程文件列表和操作状态。
         session_id: usize,
     },
+    /// RDP 远程桌面标签页。
+    RdpSession {
+        /// RDP 会话 ID，用于从应用状态表中读取桌面帧和连接状态。
+        session_id: usize,
+    },
     /// 智能助手对话标签页。
     Assistant {
         /// 助手会话 ID，对应应用持有的独立对话实体。
@@ -232,6 +237,8 @@ pub(crate) struct AppInputFocusHandles {
     pub settings_quick_keywords: FocusHandle,
     /// 右侧终端面板焦点。
     pub terminal: FocusHandle,
+    /// RDP 远程桌面焦点。
+    pub rdp: FocusHandle,
     /// Jstack 分析页焦点，用于线程名拖选后稳定接收复制快捷键。
     pub jstack_analysis: FocusHandle,
     /// Runtime 分析页焦点，用于表格单元格拖选后稳定接收复制快捷键。

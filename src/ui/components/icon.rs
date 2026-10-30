@@ -1,8 +1,8 @@
 //! 文件职责：定义 Argus 界面使用的 Lucide 图标清单与 SVG 渲染入口。
 //! 创建日期：2026-06-09
-//! 修改日期：2026-10-28
+//! 修改日期：2026-10-29
 //! 作者：Argus 开发团队
-//! 主要功能：将稳定的业务语义、快搜、智能助手和面板开关图标映射到 icondata Lucide 图标常量。
+//! 主要功能：将业务语义、快搜、智能助手、面板开关和 RDP 桌面图标映射到 icondata Lucide 图标常量。
 
 use gpui::{IntoElement, prelude::*, px, rgb, svg};
 use icondata::Icon;
@@ -42,6 +42,8 @@ pub(crate) enum ArgusIcon {
     History,
     /// 终端面板。
     Terminal,
+    /// RDP 远程桌面。
+    Desktop,
     /// 新增来源或增大数值。
     Plus,
     /// 减少数值。
@@ -144,6 +146,7 @@ impl ArgusIcon {
             Self::GitBranch,
             Self::History,
             Self::Terminal,
+            Self::Desktop,
             Self::Plus,
             Self::Minus,
             Self::Close,
@@ -211,6 +214,7 @@ impl ArgusIcon {
             Self::GitBranch => "icons/git-branch.svg",
             Self::History => "icons/history.svg",
             Self::Terminal => "icons/terminal.svg",
+            Self::Desktop => "icons/desktop.svg",
             Self::Plus => "icons/plus.svg",
             Self::Minus => "icons/minus.svg",
             Self::Close => "icons/close.svg",
@@ -304,6 +308,7 @@ impl ArgusIcon {
             Self::GitBranch => icondata::LuGitBranch,
             Self::History => icondata::LuHistory,
             Self::Terminal => icondata::LuTerminal,
+            Self::Desktop => icondata::LuMonitor,
             Self::Plus => icondata::LuPlus,
             Self::Minus => icondata::LuMinus,
             Self::Close => icondata::LuX,

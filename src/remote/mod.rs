@@ -2,11 +2,13 @@
 //! 创建日期：2026-07-08
 //! 作者：Argus 开发团队
 //! 修改日期：2026-10-29
-//! 主要功能：统一组织连接配置、SSH 公共能力、Git/SVN 仓库浏览、远程文件操作和终端会话。
+//! 主要功能：统一组织连接配置、SSH 公共能力、Git/SVN 仓库浏览、RDP 远程桌面、远程文件操作和终端会话。
 
 pub(crate) mod connection;
 mod download;
 pub(crate) mod git;
+pub(crate) mod rdp;
+pub(crate) mod rdp_certificate;
 pub(crate) mod remote_file;
 mod ssh;
 mod svn;

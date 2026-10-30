@@ -2,10 +2,11 @@
 //! 创建日期：2026-07-08
 //! 修改日期：2026-10-29
 //! 作者：Argus 开发团队
-//! 主要功能：定义连接目录表单、SSH/SMB/Git/SVN 链接表单、主机指纹确认和文件管理弹窗状态，含仓库历史版本选择。
+//! 主要功能：定义连接目录表单、SSH/SMB/Git/SVN/RDP 链接表单、主机指纹确认和文件管理弹窗状态。
 
 use super::types::TextInputState;
 use crate::remote::connection::{ConnectionCredentialId, ConnectionLinkKind, ConnectionNodeId};
+use crate::remote::rdp_certificate::RdpCertificatePrompt;
 use crate::remote::remote_file::RepositoryHistoryEntry;
 use crate::remote::svn_tls::SvnCertificatePrompt;
 use crate::ui::file_preview_window::FilePreviewWindow;
@@ -18,8 +19,18 @@ pub(crate) enum ConnectionDialogState {
     ConfirmHostKey(ConnectionHostKeyPromptState),
     /// SVN HTTPS 证书异常或已信任证书变化时的确认弹窗。
     SvnCertificate(ConnectionSvnCertificatePromptState),
+    /// RDP 连接在 TLS 握手阶段发现需要显式确认的服务器证书。
+    RdpCertificate(ConnectionRdpCertificatePromptState),
     /// 删除链接目录或任一协议链接前的二次确认弹窗。
     ConfirmDelete(ConnectionDeletePromptState),
+}
+
+/// RDP 确认绑定原会话和握手请求，批准后使用新会话 ID 重新建立连接。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ConnectionRdpCertificatePromptState {
+    pub session_id: usize,
+    pub prompt: RdpCertificatePrompt,
+    pub error_message: Option<String>,
 }
 
 /// SVN 证书弹窗绑定单次请求，避免旧按钮批准重连后出现的新证书。
@@ -98,6 +109,8 @@ pub(crate) struct ConnectionCredentialFormState {
     pub allow_smb: bool,
     /// 是否允许 SVN 使用。
     pub allow_svn: bool,
+    /// 是否允许 RDP 使用。
+    pub allow_rdp: bool,
     /// 是否作为同用户名默认凭据。
     pub is_default: bool,
     /// 新建凭据时优先勾选的协议，用于从具体链接表单打开管理器。
@@ -118,6 +131,7 @@ impl Default for ConnectionCredentialFormState {
             allow_ssh: true,
             allow_smb: false,
             allow_svn: false,
+            allow_rdp: false,
             is_default: false,
             preferred_protocol: ConnectionLinkKind::Ssh,
             error_message: None,

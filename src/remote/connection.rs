@@ -1,8 +1,8 @@
 //! 文件职责：维护链接工作区的持久化配置、目录树索引和表单校验规则。
 //! 创建日期：2026-06-26
-//! 修改日期：2026-09-24
+//! 修改日期：2026-10-29
 //! 作者：Argus 开发团队
-//! 主要功能：提供 SSH、SMB、Git、SVN 链接目录、表单校验、过滤索引和受信主机配置。
+//! 主要功能：提供 SSH、SMB、Git、SVN、RDP 链接目录、表单校验、过滤索引和受信主机配置。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -10,6 +10,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use super::rdp_certificate::RdpCertificateTrust;
 use super::svn_tls::SvnCertificateTrust;
 
 /// 链接目录和链接共享的节点 ID 类型，便于 UI 在同一棵树中统一选中、展开和定位。
@@ -22,6 +23,12 @@ pub(crate) type ConnectionCredentialId = usize;
 pub(crate) const DEFAULT_SSH_PORT: u16 = 22;
 /// SMB 连接默认端口；新增 SMB 链接表单未填写端口时使用该值。
 pub(crate) const DEFAULT_SMB_PORT: u16 = 445;
+/// RDP 默认端口。
+pub(crate) const DEFAULT_RDP_PORT: u16 = 3389;
+/// RDP 默认桌面宽度。
+pub(crate) const DEFAULT_RDP_DESKTOP_WIDTH: u16 = 1600;
+/// RDP 默认桌面高度。
+pub(crate) const DEFAULT_RDP_DESKTOP_HEIGHT: u16 = 900;
 
 /// 链接工作区持久化配置，保存目录、远程链接、共享凭据和已确认的主机指纹。
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -106,7 +113,10 @@ impl ConnectionConfig {
             credential.allowed_protocols.retain(|protocol| {
                 matches!(
                     protocol,
-                    ConnectionLinkKind::Ssh | ConnectionLinkKind::Smb | ConnectionLinkKind::Svn
+                    ConnectionLinkKind::Ssh
+                        | ConnectionLinkKind::Smb
+                        | ConnectionLinkKind::Svn
+                        | ConnectionLinkKind::Rdp
                 )
             });
             credential
@@ -116,6 +126,7 @@ impl ConnectionConfig {
                     ConnectionLinkKind::Smb => 1,
                     ConnectionLinkKind::Svn => 2,
                     ConnectionLinkKind::Git => 3,
+                    ConnectionLinkKind::Rdp => 4,
                 });
             credential.allowed_protocols.dedup();
         }
@@ -183,6 +194,9 @@ impl ConnectionConfig {
             }
             if let Some(svn) = link.svn.take() {
                 link.svn = svn.normalized_for_save().ok();
+            }
+            if let Some(rdp) = link.rdp.as_mut() {
+                rdp.retain_matching_certificate();
             }
         }
         for directory in &mut self.directories {
@@ -499,6 +513,7 @@ impl ConnectionConfig {
             smb: None,
             git: None,
             svn: None,
+            rdp: None,
         });
         if let Some(parent_id) = parent_id
             && let Some(parent) = self.directory_mut(parent_id)
@@ -530,6 +545,7 @@ impl ConnectionConfig {
             smb: Some(smb),
             git: None,
             svn: None,
+            rdp: None,
         });
         if let Some(parent_id) = parent_id
             && let Some(parent) = self.directory_mut(parent_id)
@@ -560,6 +576,7 @@ impl ConnectionConfig {
             smb: None,
             git: Some(git),
             svn: None,
+            rdp: None,
         });
         if let Some(parent_id) = parent_id
             && let Some(parent) = self.directory_mut(parent_id)
@@ -591,6 +608,39 @@ impl ConnectionConfig {
             smb: None,
             git: None,
             svn: Some(svn),
+            rdp: None,
+        });
+        if let Some(parent_id) = parent_id
+            && let Some(parent) = self.directory_mut(parent_id)
+        {
+            parent.expanded = true;
+        }
+        Ok(id)
+    }
+
+    /// 创建 RDP 远程桌面链接并返回新链接 ID。
+    pub(crate) fn add_rdp_link(
+        &mut self,
+        parent_id: Option<ConnectionNodeId>,
+        name: &str,
+        rdp: RdpLinkConfig,
+    ) -> Result<ConnectionNodeId, ConnectionValidationError> {
+        let name = validate_node_name(name)?;
+        let rdp = rdp.normalized_for_save()?;
+        self.validate_link_credential(rdp.credential_id, ConnectionLinkKind::Rdp)?;
+        self.validate_parent_directory(parent_id)?;
+        self.validate_sibling_name_available(parent_id, &name, None)?;
+
+        let id = self.take_next_id();
+        self.links.push(ConnectionLinkConfig {
+            id,
+            parent_id,
+            name,
+            ssh: None,
+            smb: None,
+            git: None,
+            svn: None,
+            rdp: Some(rdp),
         });
         if let Some(parent_id) = parent_id
             && let Some(parent) = self.directory_mut(parent_id)
@@ -644,6 +694,7 @@ impl ConnectionConfig {
         link.smb = None;
         link.git = None;
         link.svn = None;
+        link.rdp = None;
         self.trusted_svn_certificates
             .retain(|trusted| trusted.link_id != link_id);
         Ok(())
@@ -674,6 +725,7 @@ impl ConnectionConfig {
         link.smb = Some(smb);
         link.git = None;
         link.svn = None;
+        link.rdp = None;
         self.trusted_svn_certificates
             .retain(|trusted| trusted.link_id != link_id);
         Ok(())
@@ -703,6 +755,7 @@ impl ConnectionConfig {
         link.smb = None;
         link.git = Some(git);
         link.svn = None;
+        link.rdp = None;
         self.trusted_svn_certificates
             .retain(|trusted| trusted.link_id != link_id);
         Ok(())
@@ -733,7 +786,76 @@ impl ConnectionConfig {
         link.smb = None;
         link.git = None;
         link.svn = Some(svn);
+        link.rdp = None;
         self.retain_valid_svn_certificates();
+        Ok(())
+    }
+
+    /// 更新 RDP 链接名称和连接参数；同级重名校验会忽略当前链接自身。
+    pub(crate) fn update_rdp_link(
+        &mut self,
+        link_id: ConnectionNodeId,
+        name: &str,
+        rdp: RdpLinkConfig,
+    ) -> Result<(), ConnectionValidationError> {
+        let name = validate_node_name(name)?;
+        let mut rdp = rdp.normalized_for_save()?;
+        self.validate_link_credential(rdp.credential_id, ConnectionLinkKind::Rdp)?;
+        let parent_id = self
+            .link(link_id)
+            .ok_or(ConnectionValidationError::NodeNotFound)?
+            .parent_id;
+        self.validate_sibling_name_available(parent_id, &name, Some(link_id))?;
+        let link = self
+            .links
+            .iter_mut()
+            .find(|link| link.id == link_id)
+            .ok_or(ConnectionValidationError::NodeNotFound)?;
+        // 表单不携带证书例外；只在端点不变时继承当前链接已经确认的指纹。
+        if rdp.trusted_certificate.is_none() {
+            rdp.trusted_certificate = link.rdp.as_ref().and_then(|previous| {
+                previous
+                    .trusted_certificate
+                    .as_ref()
+                    .filter(|trust| trust.matches_endpoint(&rdp.host, rdp.port))
+                    .cloned()
+            });
+        }
+        link.name = name;
+        link.ssh = None;
+        link.smb = None;
+        link.git = None;
+        link.svn = None;
+        link.rdp = Some(rdp);
+        self.retain_valid_svn_certificates();
+        Ok(())
+    }
+
+    /// 仅在链接仍指向相同主机和端口时保存确认结果，避免旧弹窗扩大信任范围。
+    pub(crate) fn trust_rdp_certificate(
+        &mut self,
+        link_id: ConnectionNodeId,
+        certificate: RdpCertificateTrust,
+    ) -> Result<(), ConnectionValidationError> {
+        if !certificate.is_valid() {
+            return Err(ConnectionValidationError::InvalidRdpCertificateTrust);
+        }
+        let link = self
+            .links
+            .iter_mut()
+            .find(|link| link.id == link_id)
+            .ok_or(ConnectionValidationError::NodeNotFound)?;
+        if link.protocol() != Some(ConnectionLinkKind::Rdp) {
+            return Err(ConnectionValidationError::RdpCertificateEndpointMismatch);
+        }
+        let rdp = link
+            .rdp
+            .as_mut()
+            .ok_or(ConnectionValidationError::RdpCertificateEndpointMismatch)?;
+        if !certificate.matches_endpoint(&rdp.host, rdp.port) {
+            return Err(ConnectionValidationError::RdpCertificateEndpointMismatch);
+        }
+        rdp.trusted_certificate = Some(certificate);
         Ok(())
     }
 
@@ -1296,6 +1418,7 @@ impl ConnectionConfig {
                             Some(ConnectionLinkKind::Smb) => ConnectionTreeRowKind::SmbLink,
                             Some(ConnectionLinkKind::Git) => ConnectionTreeRowKind::GitLink,
                             Some(ConnectionLinkKind::Svn) => ConnectionTreeRowKind::SvnLink,
+                            Some(ConnectionLinkKind::Rdp) => ConnectionTreeRowKind::RdpLink,
                             Some(ConnectionLinkKind::Ssh) | None => ConnectionTreeRowKind::SshLink,
                         },
                         expanded: false,
@@ -1345,6 +1468,9 @@ pub(crate) struct ConnectionLinkConfig {
     /// SVN 仓库连接参数。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub svn: Option<SvnLinkConfig>,
+    /// RDP 远程桌面连接参数。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rdp: Option<RdpLinkConfig>,
 }
 
 /// 可跨连接复用的账号密码凭据。
@@ -1359,7 +1485,7 @@ pub(crate) struct ConnectionCredentialConfig {
     pub name: String,
     /// 凭据默认用户名；选择凭据时会填入连接表单，连接仍可单独修改用户名。
     pub username: String,
-    /// SMB 域或工作组；其他协议忽略。
+    /// SMB 域或工作组、RDP Windows 域；其他协议忽略。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domain: Option<String>,
     /// 允许使用该凭据的协议；至少包含一项。
@@ -1421,6 +1547,7 @@ impl ConnectionCredentialConfig {
                 ConnectionLinkKind::Smb => "SMB",
                 ConnectionLinkKind::Git => "Git",
                 ConnectionLinkKind::Svn => "SVN",
+                ConnectionLinkKind::Rdp => "RDP",
             })
             .collect::<Vec<_>>()
             .join("/")
@@ -1446,6 +1573,8 @@ pub(crate) enum ConnectionSecretSlot {
     SvnPassword,
     /// SVN SSH 私钥口令。
     SvnKeyPassphrase,
+    /// RDP 登录密码。
+    RdpPassword,
 }
 
 impl ConnectionSecretSlot {
@@ -1459,6 +1588,7 @@ impl ConnectionSecretSlot {
             Self::GitKeyPassphrase => "git_key_passphrase",
             Self::SvnPassword => "svn_password",
             Self::SvnKeyPassphrase => "svn_key_passphrase",
+            Self::RdpPassword => "rdp_password",
         }
     }
 }
@@ -1471,6 +1601,7 @@ impl ConnectionLinkConfig {
             .and_then(|config| config.credential_id)
             .or_else(|| self.smb.as_ref().and_then(|config| config.credential_id))
             .or_else(|| self.svn.as_ref().and_then(|config| config.credential_id))
+            .or_else(|| self.rdp.as_ref().and_then(|config| config.credential_id))
     }
 
     /// 把当前协议绑定到共用凭据，并清空内联密码。
@@ -1484,6 +1615,9 @@ impl ConnectionLinkConfig {
         } else if let Some(svn) = self.svn.as_mut() {
             svn.credential_id = Some(credential_id);
             svn.password = None;
+        } else if let Some(rdp) = self.rdp.as_mut() {
+            rdp.credential_id = Some(credential_id);
+            rdp.password.clear();
         }
     }
 
@@ -1505,6 +1639,11 @@ impl ConnectionLinkConfig {
             && svn.credential_id.is_some()
         {
             svn.password = Some(password.to_string());
+        }
+        if let Some(rdp) = self.rdp.as_mut()
+            && rdp.credential_id.is_some()
+        {
+            rdp.password = password.to_string();
         }
     }
 
@@ -1549,6 +1688,14 @@ impl ConnectionLinkConfig {
             slots.push((
                 ConnectionSecretSlot::SvnKeyPassphrase,
                 svn.private_key_passphrase.clone(),
+            ));
+        }
+        if let Some(rdp) = &self.rdp
+            && rdp.credential_id.is_none()
+        {
+            slots.push((
+                ConnectionSecretSlot::RdpPassword,
+                (!rdp.password.is_empty()).then(|| rdp.password.clone()),
             ));
         }
         slots
@@ -1612,6 +1759,13 @@ impl ConnectionLinkConfig {
                 }
                 None => false,
             },
+            ConnectionSecretSlot::RdpPassword => match &mut self.rdp {
+                Some(rdp) => {
+                    rdp.password = value.unwrap_or_default();
+                    true
+                }
+                None => false,
+            },
         }
     }
 }
@@ -1624,6 +1778,7 @@ impl ConnectionLinkConfig {
             self.smb.is_some().then_some(ConnectionLinkKind::Smb),
             self.git.is_some().then_some(ConnectionLinkKind::Git),
             self.svn.is_some().then_some(ConnectionLinkKind::Svn),
+            self.rdp.is_some().then_some(ConnectionLinkKind::Rdp),
         ];
         let mut present = protocols.into_iter().flatten();
         let protocol = present.next()?;
@@ -1654,6 +1809,11 @@ impl ConnectionLinkConfig {
         self.svn.as_ref()
     }
 
+    /// 返回 RDP 配置引用。
+    pub(crate) fn rdp_config(&self) -> Option<&RdpLinkConfig> {
+        self.rdp.as_ref()
+    }
+
     /// 返回状态栏、标签和悬浮提示可展示的远程地址。
     pub(crate) fn address_label(&self) -> String {
         match self.protocol() {
@@ -1676,6 +1836,11 @@ impl ConnectionLinkConfig {
                 .svn
                 .as_ref()
                 .map(|svn| svn.url.clone())
+                .unwrap_or_else(|| "未知链接".to_string()),
+            Some(ConnectionLinkKind::Rdp) => self
+                .rdp
+                .as_ref()
+                .map(RdpLinkConfig::address_label)
                 .unwrap_or_else(|| "未知链接".to_string()),
             None => "未知链接".to_string(),
         }
@@ -1715,6 +1880,14 @@ impl ConnectionLinkConfig {
                     .as_deref()
                     .is_some_and(|username| username.to_ascii_lowercase().contains(query));
         }
+        if let Some(rdp) = &self.rdp {
+            return rdp.host.to_ascii_lowercase().contains(query)
+                || rdp.username.to_ascii_lowercase().contains(query)
+                || rdp
+                    .domain
+                    .as_deref()
+                    .is_some_and(|domain| domain.to_ascii_lowercase().contains(query));
+        }
         false
     }
 }
@@ -1730,6 +1903,8 @@ pub(crate) enum ConnectionLinkKind {
     Git,
     /// SVN 只读仓库链接。
     Svn,
+    /// RDP 远程桌面链接。
+    Rdp,
 }
 
 /// SSH 链接参数；密码与私钥口令保存到系统凭据库，不进入设置文件。
@@ -2071,6 +2246,126 @@ impl SvnLinkConfig {
     }
 }
 
+/// RDP 远程桌面链接参数。
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct RdpLinkConfig {
+    /// RDP 服务器主机名或 IP。
+    pub host: String,
+    /// RDP 端口。
+    #[serde(default = "default_rdp_port")]
+    pub port: u16,
+    /// 登录用户名。
+    pub username: String,
+    /// Windows 域；本地账号或工作组账号可留空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    /// 登录密码；只从凭据库或旧明文配置读取，不写回设置文件。
+    #[serde(default, skip_serializing)]
+    pub password: String,
+    /// 复用的账号密码凭据；为空时使用本连接内联密码。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_id: Option<ConnectionCredentialId>,
+    /// 请求的远程桌面宽度；为空时使用默认值。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_width: Option<u16>,
+    /// 请求的远程桌面高度；为空时使用默认值。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_height: Option<u16>,
+    /// 用户显式确认的证书例外，限定到本链接的地址和指纹。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trusted_certificate: Option<RdpCertificateTrust>,
+}
+
+impl Default for RdpLinkConfig {
+    /// 构造空 RDP 配置；端口使用协议默认值，避免表单外调用得到无效端口。
+    fn default() -> Self {
+        Self {
+            host: String::new(),
+            port: DEFAULT_RDP_PORT,
+            username: String::new(),
+            domain: None,
+            password: String::new(),
+            credential_id: None,
+            desktop_width: None,
+            desktop_height: None,
+            trusted_certificate: None,
+        }
+    }
+}
+
+impl fmt::Debug for RdpLinkConfig {
+    /// 输出脱敏调试信息，密码只显示占位符。
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RdpLinkConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("domain", &self.domain)
+            .field(
+                "password",
+                &(!self.password.is_empty()).then_some("<redacted>"),
+            )
+            .field("credential_id", &self.credential_id)
+            .field("desktop_width", &self.desktop_width)
+            .field("desktop_height", &self.desktop_height)
+            .field("trusted_certificate", &self.trusted_certificate)
+            .finish()
+    }
+}
+
+impl RdpLinkConfig {
+    /// 归一化并校验 RDP 主机、端口、用户名和桌面尺寸。
+    pub(crate) fn normalized_for_save(mut self) -> Result<Self, ConnectionValidationError> {
+        self.host = validate_required_text(&self.host, ConnectionValidationError::MissingHost)?;
+        if self.port == 0 {
+            return Err(ConnectionValidationError::InvalidPort);
+        }
+        self.username =
+            validate_required_text(&self.username, ConnectionValidationError::MissingUsername)?;
+        self.domain = normalized_optional_text(self.domain.take());
+        self.password = normalized_optional_secret_text(Some(self.password)).unwrap_or_default();
+        if self.credential_id.is_none() && self.password.is_empty() {
+            return Err(ConnectionValidationError::MissingPassword);
+        }
+        self.desktop_width = Some(
+            self.desktop_width
+                .unwrap_or(DEFAULT_RDP_DESKTOP_WIDTH)
+                .clamp(640, 7680),
+        );
+        self.desktop_height = Some(
+            self.desktop_height
+                .unwrap_or(DEFAULT_RDP_DESKTOP_HEIGHT)
+                .clamp(480, 4320),
+        );
+        self.retain_matching_certificate();
+        Ok(self)
+    }
+
+    /// 修改端点或读取损坏的记录时撤销例外；后续连接重新执行严格校验。
+    fn retain_matching_certificate(&mut self) {
+        if self
+            .trusted_certificate
+            .as_ref()
+            .is_some_and(|trust| !trust.matches_endpoint(&self.host, self.port))
+        {
+            self.trusted_certificate = None;
+        }
+    }
+
+    /// 返回状态栏和连接树可展示的 RDP 地址；存在域时使用 `DOMAIN\\user` 形式。
+    pub(crate) fn address_label(&self) -> String {
+        let username = self
+            .domain
+            .as_deref()
+            .map(str::trim)
+            .filter(|domain| !domain.is_empty())
+            .map(|domain| format!("{domain}\\{}", self.username))
+            .unwrap_or_else(|| self.username.clone());
+        format!("{username}@{}:{}", self.host, self.port)
+    }
+}
+
 /// 用户确认可信的 SSH 主机指纹。
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct TrustedHostKeyConfig {
@@ -2131,6 +2426,8 @@ pub(crate) enum ConnectionTreeRowKind {
     GitLink,
     /// SVN 仓库链接叶子节点。
     SvnLink,
+    /// RDP 远程桌面链接叶子节点。
+    RdpLink,
 }
 
 /// 删除连接节点后的节点类型，用于应用层展示差异化提示。
@@ -2146,6 +2443,8 @@ pub(crate) enum ConnectionDeletedNodeKind {
     GitLink,
     /// 被删除的是 SVN 链接。
     SvnLink,
+    /// 被删除的是 RDP 链接。
+    RdpLink,
     /// 被删除的是协议缺失的损坏链接。
     UnknownLink,
 }
@@ -2158,6 +2457,7 @@ impl From<ConnectionLinkKind> for ConnectionDeletedNodeKind {
             ConnectionLinkKind::Smb => Self::SmbLink,
             ConnectionLinkKind::Git => Self::GitLink,
             ConnectionLinkKind::Svn => Self::SvnLink,
+            ConnectionLinkKind::Rdp => Self::RdpLink,
         }
     }
 }
@@ -2201,6 +2501,12 @@ pub(crate) enum ConnectionValidationError {
     /// 证书确认不能用于其他链接类型或不同 HTTPS 服务端点。
     #[error("SVN 证书与当前链接的 HTTPS 主机或端口不匹配，请重新连接并确认")]
     SvnCertificateEndpointMismatch,
+    /// RDP 证书指纹或允许的异常无效。
+    #[error("RDP 证书信任记录无效，请重新确认服务端证书")]
+    InvalidRdpCertificateTrust,
+    /// 旧证书确认不能用于修改后的 RDP 连接地址。
+    #[error("RDP 证书与当前链接的主机或端口不匹配，请重新连接并确认")]
+    RdpCertificateEndpointMismatch,
     /// HTTPS 用户名与令牌未成对填写。
     #[error("HTTPS 用户名与访问令牌必须同时填写或同时留空")]
     IncompleteHttpCredential,
@@ -2297,6 +2603,11 @@ fn default_ssh_port() -> u16 {
 /// 返回 SMB 默认端口。
 fn default_smb_port() -> u16 {
     DEFAULT_SMB_PORT
+}
+
+/// 返回 RDP 默认端口。
+fn default_rdp_port() -> u16 {
+    DEFAULT_RDP_PORT
 }
 
 /// 返回 SMB 共享内默认初始目录。
@@ -2497,7 +2808,10 @@ fn normalized_credential_protocols(
     protocols.retain(|protocol| {
         matches!(
             protocol,
-            ConnectionLinkKind::Ssh | ConnectionLinkKind::Smb | ConnectionLinkKind::Svn
+            ConnectionLinkKind::Ssh
+                | ConnectionLinkKind::Smb
+                | ConnectionLinkKind::Svn
+                | ConnectionLinkKind::Rdp
         )
     });
     protocols.sort_by_key(|protocol| match protocol {
@@ -2505,6 +2819,7 @@ fn normalized_credential_protocols(
         ConnectionLinkKind::Smb => 1,
         ConnectionLinkKind::Svn => 2,
         ConnectionLinkKind::Git => 3,
+        ConnectionLinkKind::Rdp => 4,
     });
     protocols.dedup();
     if protocols.is_empty() {
@@ -3105,6 +3420,67 @@ mod tests {
         );
     }
 
+    /// 验证 RDP 链接会生成 RDP 树行、地址提示并保存为 RDP 协议。
+    #[test]
+    fn add_rdp_link_creates_rdp_tree_row() {
+        let mut config = ConnectionConfig::default();
+        let link_id = config
+            .add_rdp_link(
+                None,
+                "生产桌面",
+                RdpLinkConfig {
+                    host: "10.0.0.3".to_string(),
+                    port: DEFAULT_RDP_PORT,
+                    username: "admin".to_string(),
+                    domain: Some("WORKGROUP".to_string()),
+                    password: "secret".to_string(),
+                    credential_id: None,
+                    desktop_width: None,
+                    desktop_height: None,
+                    trusted_certificate: None,
+                },
+            )
+            .unwrap();
+
+        let link = config.link(link_id).expect("应保存 RDP 链接");
+        assert_eq!(link.protocol(), Some(ConnectionLinkKind::Rdp));
+        assert_eq!(link.address_label(), "WORKGROUP\\admin@10.0.0.3:3389");
+        let rows = config.visible_rows("", Some(link_id));
+        assert_eq!(rows[0].kind, ConnectionTreeRowKind::RdpLink);
+        assert_eq!(
+            rows[0].tooltip.as_deref(),
+            Some("WORKGROUP\\admin@10.0.0.3:3389")
+        );
+    }
+
+    /// 验证 RDP 主机、用户名和桌面尺寸会在保存前校验并限制在安全范围内。
+    #[test]
+    fn rdp_link_validation_rejects_missing_fields_and_clamps_desktop() {
+        let missing_host = RdpLinkConfig {
+            host: " ".to_string(),
+            port: DEFAULT_RDP_PORT,
+            username: "admin".to_string(),
+            ..Default::default()
+        }
+        .normalized_for_save()
+        .unwrap_err();
+        assert_eq!(missing_host, ConnectionValidationError::MissingHost);
+
+        let rdp = RdpLinkConfig {
+            host: "10.0.0.3".to_string(),
+            port: DEFAULT_RDP_PORT,
+            username: "admin".to_string(),
+            password: "secret".to_string(),
+            desktop_width: Some(10),
+            desktop_height: Some(10_000),
+            ..Default::default()
+        }
+        .normalized_for_save()
+        .unwrap();
+        assert_eq!(rdp.desktop_width, Some(640));
+        assert_eq!(rdp.desktop_height, Some(4320));
+    }
+
     /// 验证 SMB 配置会拦截缺失密码，并规范化共享内初始目录。
     #[test]
     fn smb_link_validation_rejects_missing_password_and_normalizes_dir() {
@@ -3466,6 +3842,7 @@ mod tests {
             smb: None,
             git: None,
             svn: None,
+            rdp: None,
         };
 
         let slots = link.secret_slots();

@@ -1,8 +1,8 @@
 //! 文件职责：渲染链接工作区左侧远程链接目录树。
 //! 创建日期：2026-06-26
-//! 修改日期：2026-10-28
+//! 修改日期：2026-10-29
 //! 作者：Argus 开发团队
-//! 主要功能：展示目录与多协议链接、处理选择、过滤、打开会话及链接拖放移动。
+//! 主要功能：展示目录与 SSH、SMB、Git、SVN、RDP 链接，处理选择、过滤、打开会话及链接拖放移动。
 
 use std::ops::Range;
 
@@ -16,7 +16,8 @@ use crate::remote::connection::{ConnectionTreeRow, ConnectionTreeRowKind};
 use crate::theme::AppTheme;
 use crate::ui::components::icon::{ArgusIcon, render_icon};
 use crate::ui::components::material_icon::{
-    MaterialIcon, folder_icon, git_icon, render_material_icon, smb_icon, ssh_icon, svn_icon,
+    MaterialIcon, folder_icon, git_icon, rdp_icon, render_material_icon, smb_icon, ssh_icon,
+    svn_icon,
 };
 
 /// 16px 图标之间保留 8px 纵向留白，与来源树保持一致并保证虚拟列表滚动稳定。
@@ -232,6 +233,7 @@ fn icon_for_row(kind: ConnectionTreeRowKind, expanded: bool) -> &'static Materia
         ConnectionTreeRowKind::SmbLink => smb_icon(),
         ConnectionTreeRowKind::GitLink => git_icon(),
         ConnectionTreeRowKind::SvnLink => svn_icon(),
+        ConnectionTreeRowKind::RdpLink => rdp_icon(),
     }
 }
 
@@ -249,6 +251,7 @@ fn render_row(
         ConnectionTreeRowKind::SmbLink => "smb",
         ConnectionTreeRowKind::GitLink => "git",
         ConnectionTreeRowKind::SvnLink => "svn",
+        ConnectionTreeRowKind::RdpLink => "rdp",
     };
     let tooltip = row.tooltip.clone();
     let tooltip_theme = theme.clone();

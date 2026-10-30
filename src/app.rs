@@ -337,6 +337,16 @@ pub(crate) struct ArgusApp {
     pub remote_file_sessions: HashMap<usize, RemoteFileSessionState>,
     /// 下一个远程文件管理会话 ID。
     pub next_remote_file_session_id: usize,
+    /// RDP 远程桌面会话状态表。
+    pub rdp_sessions: HashMap<usize, crate::remote::rdp::RdpSessionState>,
+    /// 下一个 RDP 会话 ID。
+    pub next_rdp_session_id: usize,
+    /// 无 Context 的关闭入口暂存最后一帧，在下一次主窗口渲染时回收 GPU 纹理。
+    pub pending_rdp_image_drops: Vec<Arc<gpui::RenderImage>>,
+    /// 最近接收输入的 RDP 会话，用于在失焦或任何标签切换路径释放按键。
+    pub rdp_input_session_id: Option<usize>,
+    /// 主窗口持有的 RDP 焦点和激活状态订阅，避免逐帧重复注册。
+    pub rdp_input_subscriptions: Vec<gpui::Subscription>,
     /// 当前打开的远程文件管理弹窗。
     pub remote_file_dialog: Option<RemoteFileDialogState>,
     /// 远程文件预览窗口及自动重试状态，按文件管理会话 ID 复用。
@@ -513,6 +523,11 @@ impl ArgusApp {
             terminal_selection_autoscroll_loop_active: false,
             remote_file_sessions: HashMap::new(),
             next_remote_file_session_id: 1,
+            rdp_sessions: HashMap::new(),
+            next_rdp_session_id: 1,
+            pending_rdp_image_drops: Vec::new(),
+            rdp_input_session_id: None,
+            rdp_input_subscriptions: Vec::new(),
             remote_file_dialog: None,
             remote_file_previews: HashMap::new(),
             next_remote_file_preview_request_id: 1,
@@ -573,6 +588,7 @@ impl ArgusApp {
                 archive_password: cx.focus_handle(),
                 settings_quick_keywords: cx.focus_handle(),
                 terminal: cx.focus_handle(),
+                rdp: cx.focus_handle(),
                 jstack_analysis: cx.focus_handle(),
                 runtime_analysis: cx.focus_handle(),
                 runtime_filter_keyword: cx.focus_handle(),
@@ -1207,6 +1223,9 @@ impl ArgusApp {
             TabKind::RemoteFileManager { session_id } => {
                 self.disconnect_remote_file_session(*session_id);
             }
+            TabKind::RdpSession { session_id } => {
+                self.disconnect_rdp_session(*session_id);
+            }
             TabKind::Assistant { session_id } => {
                 // 实体 Drop 会取消仍在运行的模型/工具任务。
                 self.assistant_tabs.remove(session_id);
@@ -1240,6 +1259,7 @@ impl ArgusApp {
             | TabKind::LogSource { .. }
             | TabKind::SshTerminal { .. }
             | TabKind::RemoteFileManager { .. }
+            | TabKind::RdpSession { .. }
             | TabKind::RuntimeAnalysis { .. }
             | TabKind::Assistant { .. } => {
                 self.jstack_analyses.clear();
@@ -1259,6 +1279,7 @@ impl ArgusApp {
             | TabKind::JstackAnalysis { .. }
             | TabKind::SshTerminal { .. }
             | TabKind::RemoteFileManager { .. }
+            | TabKind::RdpSession { .. }
             | TabKind::Assistant { .. } => {
                 self.runtime_analyses.clear();
             }
@@ -1273,6 +1294,7 @@ impl ArgusApp {
             | TabKind::LogSource { .. }
             | TabKind::JstackAnalysis { .. }
             | TabKind::RemoteFileManager { .. }
+            | TabKind::RdpSession { .. }
             | TabKind::RuntimeAnalysis { .. }
             | TabKind::Assistant { .. } => None,
         };
@@ -1296,6 +1318,7 @@ impl ArgusApp {
             | TabKind::JstackAnalysis { .. }
             | TabKind::RuntimeAnalysis { .. }
             | TabKind::SshTerminal { .. }
+            | TabKind::RdpSession { .. }
             | TabKind::Assistant { .. } => None,
         };
         let sessions_to_disconnect = self
@@ -1318,7 +1341,8 @@ impl ArgusApp {
             | TabKind::JstackAnalysis { .. }
             | TabKind::RuntimeAnalysis { .. }
             | TabKind::SshTerminal { .. }
-            | TabKind::RemoteFileManager { .. } => None,
+            | TabKind::RemoteFileManager { .. }
+            | TabKind::RdpSession { .. } => None,
         };
         if let Some(session_id) = kept_session_id {
             self.assistant_tabs.retain(|id, _| *id == session_id);
@@ -1539,6 +1563,8 @@ impl ArgusApp {
             return;
         }
         if self.tabs.iter().any(|tab| tab.id == tab_id) {
+            // 切换标签前释放 RDP 已按下按键，避免远端按键状态跨标签残留。
+            self.release_rdp_input();
             self.active_tab_id = Some(tab_id);
             self.close_log_search_results_for_active_non_log_tab();
             self.sync_source_tree_selection_from_active_tab();
@@ -1557,6 +1583,7 @@ impl ArgusApp {
             self.active_tab_kind(),
             TabKind::JstackAnalysis { .. }
                 | TabKind::RuntimeAnalysis { .. }
+                | TabKind::RdpSession { .. }
                 | TabKind::Assistant { .. }
         );
         if is_non_log_tab && self.has_log_search_activity() {
@@ -1686,6 +1713,7 @@ impl ArgusApp {
         self.retain_runtime_analysis_for_tab_kind(&kept_kind);
         self.retain_terminal_session_for_tab_kind(&kept_kind);
         self.retain_remote_file_session_for_tab_kind(&kept_kind);
+        self.retain_rdp_session_for_tab_kind(&kept_kind);
         self.retain_assistant_tab_for_tab_kind(&kept_kind);
         self.active_tab_id = Some(tab_id);
         self.close_log_search_results_for_active_non_log_tab();
@@ -1715,6 +1743,7 @@ impl ArgusApp {
         self.runtime_analyses.clear();
         self.disconnect_all_terminal_sessions();
         self.disconnect_all_remote_file_sessions();
+        self.disconnect_all_rdp_sessions();
         self.assistant_tabs.clear();
         self.active_tab_id = None;
         self.hovered_tab_id = None;
@@ -2000,6 +2029,7 @@ fn source_id_for_tab_kind(kind: &TabKind) -> Option<SourceId> {
         | TabKind::RuntimeAnalysis { .. }
         | TabKind::SshTerminal { .. }
         | TabKind::RemoteFileManager { .. }
+        | TabKind::RdpSession { .. }
         | TabKind::Assistant { .. } => None,
     }
 }

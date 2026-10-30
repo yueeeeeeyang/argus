@@ -4,17 +4,21 @@
 //! 作者：Argus 开发团队
 //! 主要功能：计算滚动条几何、支持悬停显隐和拖拽，并提供普通滚动容器与虚拟列表的通用滑块。
 
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Mutex, OnceLock};
 
 use gpui::{
-    AnyElement, IntoElement, ListState, MouseButton, MouseDownEvent, MouseExitEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, ScrollHandle, Styled, Window, canvas, div, point,
-    prelude::*, px, rgb,
+    AnyElement, AvailableSpace, IntoElement, ListOffset, ListState, MouseButton, MouseDownEvent,
+    MouseExitEvent, MouseMoveEvent, MouseUpEvent, Pixels, ScrollHandle, Styled, Window, canvas,
+    div, point, prelude::*, px, rgb,
 };
 
 use crate::theme::AppTheme;
+
+#[cfg(test)]
+mod list_tests;
 
 /// 自绘滚动条滑块的几何指标。
 ///
@@ -167,6 +171,62 @@ fn scrollbar_drag_offset(id: &str) -> Option<f32> {
         .and_then(|offsets| offsets.get(id).copied())
 }
 
+/// 对比窗口独立保存悬停和拖拽状态，多个窗口不能通过相同元素名称互相干扰。
+#[derive(Clone, Default)]
+pub(crate) struct ListScrollbarState {
+    hovered: Rc<Cell<bool>>,
+    drag_offset: Rc<Cell<Option<f32>>>,
+    drag_geometry: Rc<RefCell<Option<ListScrollbarGeometry>>>,
+}
+
+impl ListScrollbarState {
+    pub(crate) fn is_hovered(&self) -> bool {
+        self.hovered.get()
+    }
+
+    pub(crate) fn hover_handler(&self) -> impl Fn(&bool, &mut Window, &mut gpui::App) + 'static {
+        let state = self.clone();
+        move |hovered, window, _| {
+            if state.hovered.replace(*hovered) != *hovered {
+                window.refresh();
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ListScrollbarGeometry {
+    metrics: ScrollbarMetrics,
+    logical_start: f64,
+    logical_max: f64,
+}
+
+#[derive(Clone)]
+enum ScrollbarDragHandle {
+    Shared(&'static str),
+    Local(&'static str, Rc<Cell<Option<f32>>>),
+}
+
+impl ScrollbarDragHandle {
+    fn id(&self) -> &'static str {
+        match self {
+            Self::Shared(id) | Self::Local(id, _) => id,
+        }
+    }
+    fn get(&self) -> Option<f32> {
+        match self {
+            Self::Shared(id) => scrollbar_drag_offset(id),
+            Self::Local(_, offset) => offset.get(),
+        }
+    }
+    fn set(&self, offset: Option<f32>) {
+        match self {
+            Self::Shared(id) => set_scrollbar_drag_offset(id, offset),
+            Self::Local(_, current) => current.set(offset),
+        }
+    }
+}
+
 /// 渲染普通滚动容器的纵向滚动条；仅在悬停或拖拽时创建，避免透明滑块拦截鼠标。
 pub(crate) fn render_scroll_handle_vertical_scrollbar(
     scroll_handle: ScrollHandle,
@@ -189,7 +249,7 @@ pub(crate) fn render_scroll_handle_vertical_scrollbar(
     )?;
     let handle = scroll_handle.clone();
     Some(render_vertical_scrollbar_thumb(
-        thumb_id,
+        ScrollbarDragHandle::Shared(thumb_id),
         metrics,
         bounds.top(),
         theme,
@@ -202,48 +262,144 @@ pub(crate) fn render_scroll_handle_vertical_scrollbar(
     ))
 }
 
-/// 渲染虚拟列表的纵向滚动条；几何数据直接取自 `ListState`。
+/// 按完整逻辑行范围渲染虚拟列表滚动条，不把尚未测量的行误当作零高度。
 pub(crate) fn render_list_vertical_scrollbar(
     list_state: ListState,
-    hover_id: &'static str,
+    interaction: ListScrollbarState,
     thumb_id: &'static str,
     theme: &AppTheme,
 ) -> Option<AnyElement> {
-    if !scrollbar_hovered(hover_id) && scrollbar_drag_offset(thumb_id).is_none() {
+    if !interaction.is_hovered() && interaction.drag_offset.get().is_none() {
         return None;
     }
-    let viewport = list_state.viewport_bounds();
-    let max_scroll = list_state.max_offset_for_scrollbar().height;
-    if viewport.size.height <= px(0.0) || max_scroll <= px(0.0) {
+    let theme = theme.clone();
+    // 此元素放在列表之后，prepaint 时已完成当前视口测量；渲染阶段读取会滞后一帧，
+    // 跳到尚未显示过的区域或调整窗口宽度时尤其容易读到失效的行高。
+    Some(
+        canvas(
+            move |bounds, window, cx| {
+                let current = list_scrollbar_metrics(&list_state)?;
+                let mut geometry = interaction.drag_geometry.borrow().unwrap_or(current);
+                // 拖拽过程中固定可视比例与映射，进入换行较多的区域也不会改变同一指针的目标。
+                geometry.metrics.thumb_start = geometry.metrics.track_start
+                    + (geometry.metrics.track_length - geometry.metrics.thumb_length)
+                        * (current.logical_start / geometry.logical_max).clamp(0.0, 1.0) as f32;
+                let drag_state = list_state.clone();
+                let start_geometry = interaction.drag_geometry.clone();
+                let end_geometry = interaction.drag_geometry.clone();
+                let thumb = render_vertical_scrollbar_thumb(
+                    ScrollbarDragHandle::Local(thumb_id, interaction.drag_offset.clone()),
+                    geometry.metrics,
+                    bounds.top(),
+                    &theme,
+                    move |scroll| {
+                        scroll_list_to_position(&drag_state, geometry.logical_max, scroll)
+                    },
+                    move || *start_geometry.borrow_mut() = Some(geometry),
+                    move || *end_geometry.borrow_mut() = None,
+                );
+                let mut overlay = div().size_full().child(thumb).into_any_element();
+                overlay.layout_as_root(bounds.size.map(AvailableSpace::Definite), window, cx);
+                overlay.prepaint_at(bounds.origin, window, cx);
+                Some(overlay)
+            },
+            |_, overlay, window, cx| {
+                if let Some(mut overlay) = overlay {
+                    overlay.paint(window, cx);
+                }
+            },
+        )
+        .absolute()
+        .top(px(0.0))
+        .left(px(0.0))
+        .size_full()
+        .into_any_element(),
+    )
+}
+
+/// 用实际可见行的首尾比例表示逻辑范围，只访问当前视口，不遍历整个文件。
+/// 行内比例使用双精度，避免文件末尾的超长行把很小的可见范围舍入成零。
+fn list_scrollbar_metrics(list: &ListState) -> Option<ListScrollbarGeometry> {
+    let viewport = list.viewport_bounds();
+    let count = list.item_count();
+    let top = list.logical_scroll_top();
+    if count == 0 || viewport.size.height <= px(0.0) {
         return None;
     }
-    let current_scroll = -list_state.scroll_px_offset_for_scrollbar().y;
-    let metrics = scrollbar_metrics(
-        viewport.size.height,
-        viewport.size.height + max_scroll,
-        current_scroll,
-        SCROLLBAR_TRACK_PADDING,
-        SCROLLBAR_MIN_THUMB,
-    )?;
-    let drag_state = list_state.clone();
-    let drag_start_state = list_state.clone();
-    let drag_end_state = list_state.clone();
-    Some(render_vertical_scrollbar_thumb(
-        thumb_id,
-        metrics,
-        viewport.top(),
-        theme,
-        move |scroll| {
-            drag_state.set_offset_from_scrollbar(point(px(0.0), -scroll));
+    let first = list.bounds_for_item(top.item_ix)?;
+    if first.size.height <= px(0.0) {
+        return None;
+    }
+    let start = top.item_ix as f64
+        + (f64::from(f32::from(top.offset_in_item)) / f64::from(f32::from(first.size.height)))
+            .clamp(0.0, 1.0);
+    let mut end = start;
+    for index in top.item_ix..count {
+        let Some(bounds) = list.bounds_for_item(index) else {
+            break;
+        };
+        if bounds.top() >= viewport.bottom() {
+            break;
+        }
+        let fraction = if bounds.size.height > px(0.0) {
+            (f64::from(f32::from(viewport.bottom() - bounds.top()))
+                / f64::from(f32::from(bounds.size.height)))
+            .clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        end = index as f64 + fraction;
+        if bounds.bottom() >= viewport.bottom() {
+            break;
+        }
+    }
+    let visible = end - start;
+    if visible <= 0.0 || visible >= count as f64 {
+        return None;
+    }
+    let track_length = (viewport.size.height - px(SCROLLBAR_TRACK_PADDING * 2.0)).max(px(1.0));
+    let thumb_length = (track_length * (visible / count as f64) as f32)
+        .clamp(px(SCROLLBAR_MIN_THUMB), track_length);
+    let logical_max = count as f64 - visible;
+    Some(ListScrollbarGeometry {
+        metrics: ScrollbarMetrics {
+            thumb_start: px(SCROLLBAR_TRACK_PADDING)
+                + (track_length - thumb_length) * (start / logical_max).clamp(0.0, 1.0) as f32,
+            thumb_length,
+            track_start: px(SCROLLBAR_TRACK_PADDING),
+            track_length,
+            // 虚拟列表的拖拽偏移是 0..1 的归一化进度，不使用不完整的实测像素总高。
+            max_scroll: px(1.0),
         },
-        move || drag_start_state.scrollbar_drag_started(),
-        move || drag_end_state.scrollbar_drag_ended(),
-    ))
+        logical_start: start,
+        logical_max,
+    })
+}
+
+/// 拖拽按逻辑行定位；末端直接交给列表从真实最后一行回填，不依赖未测量区的高度。
+fn scroll_list_to_position(list: &ListState, logical_max: f64, scroll: Pixels) {
+    if scroll >= px(1.0) {
+        list.scroll_to(ListOffset {
+            item_ix: list.item_count(),
+            offset_in_item: px(0.0),
+        });
+        return;
+    }
+    let logical = f64::from(f32::from(scroll).max(0.0)) * logical_max;
+    let item_ix = (logical.floor() as usize).min(list.item_count().saturating_sub(1));
+    let offset_in_item = list
+        .bounds_for_item(item_ix)
+        .map(|bounds| bounds.size.height * logical.fract() as f32)
+        .unwrap_or(px(0.0));
+    list.scroll_to(ListOffset {
+        item_ix,
+        offset_in_item,
+    });
 }
 
 /// 渲染可拖拽纵向滑块；按下时记录指针在滑块内的偏移，移动时交给调用方滚动。
 fn render_vertical_scrollbar_thumb<Drag, DragStart, DragEnd>(
-    thumb_id: &'static str,
+    drag: ScrollbarDragHandle,
     metrics: ScrollbarMetrics,
     viewport_top: Pixels,
     theme: &AppTheme,
@@ -256,6 +412,7 @@ where
     DragStart: Fn() + 'static,
     DragEnd: Fn() + 'static,
 {
+    let thumb_id = drag.id();
     let on_drag = Rc::new(on_drag);
     let on_drag_start = Rc::new(on_drag_start);
     let on_drag_end = Rc::new(on_drag_end);
@@ -278,6 +435,7 @@ where
                 move |thumb_bounds, _, window: &mut Window, _| {
                     window.on_mouse_event({
                         let on_drag_start = on_drag_start.clone();
+                        let drag = drag.clone();
                         move |event: &MouseDownEvent, phase, _, cx| {
                             if !phase.bubble()
                                 || event.button != MouseButton::Left
@@ -286,49 +444,50 @@ where
                                 return;
                             }
                             on_drag_start();
-                            set_scrollbar_drag_offset(
-                                thumb_id,
-                                Some(f32::from(event.position.y - thumb_bounds.top())),
-                            );
+                            drag.set(Some(f32::from(event.position.y - thumb_bounds.top())));
                             cx.stop_propagation();
                         }
                     });
                     window.on_mouse_event({
                         let on_drag = on_drag.clone();
-                        move |event: &MouseMoveEvent, phase, _, cx| {
+                        let drag = drag.clone();
+                        move |event: &MouseMoveEvent, phase, window, cx| {
                             if !phase.bubble() || !event.dragging() {
                                 return;
                             }
-                            let Some(cursor_offset) = scrollbar_drag_offset(thumb_id) else {
+                            let Some(cursor_offset) = drag.get() else {
                                 return;
                             };
                             let pointer = event.position.y - viewport_top;
                             let scroll =
                                 scrollbar_scroll_for_drag(pointer, px(cursor_offset), &metrics);
                             on_drag(scroll);
+                            window.refresh();
                             cx.stop_propagation();
                         }
                     });
                     window.on_mouse_event({
                         let on_drag_end = on_drag_end.clone();
+                        let drag = drag.clone();
                         move |_: &MouseExitEvent, phase, _, _| {
-                            if !phase.capture() || scrollbar_drag_offset(thumb_id).is_none() {
+                            if !phase.capture() || drag.get().is_none() {
                                 return;
                             }
-                            set_scrollbar_drag_offset(thumb_id, None);
+                            drag.set(None);
                             on_drag_end();
                         }
                     });
                     window.on_mouse_event({
                         let on_drag_end = on_drag_end.clone();
+                        let drag = drag.clone();
                         move |event: &MouseUpEvent, phase, _, cx| {
                             if !phase.capture() || event.button != MouseButton::Left {
                                 return;
                             }
-                            if scrollbar_drag_offset(thumb_id).is_none() {
+                            if drag.get().is_none() {
                                 return;
                             }
-                            set_scrollbar_drag_offset(thumb_id, None);
+                            drag.set(None);
                             on_drag_end();
                             cx.stop_propagation();
                         }
