@@ -870,11 +870,10 @@ impl ArgusApp {
         match self.connection_dialog.clone() {
             // 证书信任必须明确点击相应按钮，避免 Enter 在意外弹出的确认框中授权。
             Some(
-                ConnectionDialogState::SvnCertificate(_) | ConnectionDialogState::RdpCertificate(_),
+                ConnectionDialogState::SvnCertificate(_)
+                | ConnectionDialogState::RdpCertificate(_)
+                | ConnectionDialogState::ConfirmHostKey(_),
             ) => {}
-            Some(ConnectionDialogState::ConfirmHostKey(prompt)) => {
-                self.confirm_connection_host_key_prompt(prompt)
-            }
             Some(ConnectionDialogState::ConfirmDelete(prompt)) => {
                 self.confirm_delete_connection_node(prompt.node_id)
             }
@@ -1016,6 +1015,9 @@ impl ArgusApp {
         link_id: ConnectionNodeId,
         pending: PendingHostKey,
     ) {
+        if self.connection_dialog.is_some() {
+            return;
+        }
         self.connection_dialog = Some(ConnectionDialogState::ConfirmHostKey(
             ConnectionHostKeyPromptState {
                 session_id,
@@ -1024,6 +1026,8 @@ impl ArgusApp {
                 host: pending.host,
                 port: pending.port,
                 fingerprint: pending.fingerprint,
+                previous_fingerprint: pending.previous_fingerprint,
+                error_message: None,
             },
         ));
     }

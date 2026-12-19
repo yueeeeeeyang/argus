@@ -5,6 +5,7 @@
 //! 主要功能：统一导出连接树操作、远程文件操作、终端操作和 RDP 桌面操作子模块。
 
 mod connection_actions;
+mod host_key_actions;
 mod rdp_actions;
 mod remote_file_actions;
 mod terminal_actions;

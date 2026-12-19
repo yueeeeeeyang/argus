@@ -129,6 +129,36 @@ pub(crate) async fn run_agent_loop(request: AgentLoopRequest) {
     let _ = event_sender
         .send(AgentEvent::Status(AgentSessionStatus::Investigating))
         .await;
+    if !context.scope.deferred_roots.is_empty() {
+        let scope = context.scope.clone();
+        let token = cancellation.clone();
+        let prepared = tokio::task::spawn_blocking(move || scope.prepare_workspace(&token)).await;
+        if cancellation.is_cancelled() {
+            if event_sender
+                .send(AgentEvent::Status(AgentSessionStatus::Cancelled))
+                .await
+                .is_err()
+            {
+                context.trace(
+                    AgentTraceKind::Status,
+                    "助手会话已关闭",
+                    "已停止准备日志工作目录",
+                );
+            }
+            return;
+        }
+        if let Err(error) = prepared
+            .map_err(anyhow::Error::from)
+            .and_then(|result| result)
+        {
+            fail_session(
+                &event_sender,
+                format!("准备助手日志工作目录失败：{error:#}"),
+            )
+            .await;
+            return;
+        }
+    }
     let (skills, skill_warnings) = enabled_skills(&config, &config_root);
     for warning in &skill_warnings {
         context.trace(AgentTraceKind::Warning, "Skill 加载警告", warning.clone());

@@ -41,7 +41,11 @@ pub(crate) fn render_content_body(
         TabKind::Empty
             if app.is_source_loading && app.workspace == crate::app::Workspace::LogAnalysis =>
         {
-            render_source_load_progress(app, theme)
+            if let Some(preview) = &app.source_preview {
+                render_prefix(preview, app, theme, cx)
+            } else {
+                render_source_load_progress(app, theme)
+            }
         }
         TabKind::Empty if app.workspace == crate::app::Workspace::Connections => {
             render_empty_state(
@@ -214,6 +218,56 @@ fn render_welcome_tile(
         )
 }
 
+/// 首屏只使用独立文本，不共享正式行号、搜索、选择或导出状态。
+fn render_prefix(
+    preview: &crate::log_io::preview::LogPreview,
+    app: &ArgusApp,
+    theme: &AppTheme,
+    cx: &mut Context<ArgusApp>,
+) -> AnyElement {
+    let rows = preview.rows.clone();
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .overflow_hidden()
+        .bg(rgb(theme.content))
+        .child(
+            div()
+                .flex_none()
+                .px_3()
+                .py_1()
+                .text_size(px(12.))
+                .text_color(rgb(theme.foreground_muted))
+                .child(format!("{}  ·  开头预览，正在准备完整日志…", preview.label)),
+        )
+        .child(
+            uniform_list(
+                "log-prefix-preview",
+                rows.len(),
+                cx.processor(move |_, range: Range<usize>, _, _| {
+                    range
+                        .map(|index| {
+                            div()
+                                .h(px(LOG_VIEWER_ROW_HEIGHT))
+                                .px_3()
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .child(log_viewer_display_text(&rows[index]).into_owned())
+                        })
+                        .collect()
+                }),
+            )
+            .font_family(ARGUS_LOG_FONT_FAMILY)
+            .text_size(px(app.log_content_font_size))
+            .text_color(rgb(theme.foreground))
+            .flex_1()
+            .min_h_0(),
+        )
+        .into_any_element()
+}
+
 /// 渲染当前日志 tab 对应的读取状态或真实日志文本。
 pub(crate) fn render_log_source_content(
     app: &mut ArgusApp,
@@ -234,6 +288,10 @@ pub(crate) fn render_log_source_content(
             app,
             theme,
         ),
+        Some(LogOpenState::Loading {
+            preview: Some(prefix),
+            ..
+        }) => render_prefix(prefix, app, theme, cx),
         Some(LogOpenState::Loading { message, .. }) => {
             render_loading_state("正在读取日志", message, source_id, app, theme)
         }
@@ -408,17 +466,6 @@ pub(crate) fn render_paged_log(
     let horizontal_scroll_left = state.paged_scroll.left_px;
     let highlight_cache = state.highlight_cache.clone();
     let paged_viewport_handle = state.paged_viewport_handle.clone();
-    let cached_lines = handle.cached_lines(first_line_index, visible_rows);
-
-    app.request_paged_log_prefetch(
-        tab_id,
-        source_id,
-        handle.clone(),
-        first_line_index,
-        visible_rows,
-        cx,
-    );
-
     let line_number_width = log_viewer_line_number_width(line_count);
     let (visible_char_range, horizontal_offset) = paged_visible_text_range(
         horizontal_scroll_left,
@@ -426,25 +473,63 @@ pub(crate) fn render_paged_log(
         line_number_width,
         app.log_content_font_size,
     );
-    let highlight_prefetch_lines = cached_lines
-        .iter()
-        .filter_map(|line| {
-            let line = line.as_ref()?;
-            let visible_text = visible_log_text_from_raw(&line.text, Some(&visible_char_range));
+    let visible_range = first_line_index
+        ..first_line_index
+            .saturating_add(visible_rows)
+            .min(line_count);
+    app.request_paged_log_prefetch(
+        tab_id,
+        handle,
+        crate::app::PagedLogPrefetchRequest {
+            source_id,
+            generation: app
+                .log_reader_generations
+                .get(&source_id)
+                .copied()
+                .unwrap_or_default(),
+            rows: visible_range,
+            columns: visible_char_range,
+            fractional_top,
+            horizontal_offset,
+            viewport_size: viewport_bounds.size,
+        },
+        cx,
+    );
+    let viewport = app
+        .log_tab_view_state(tab_id)
+        .expect("当前分页标签已初始化")
+        .paged_viewport
+        .clone();
+    // 正文、行号、打点与搜索高亮必须共享同一屏坐标。滚动条独立使用最新指针目标。
+    let Some(frame) = viewport.displayed() else {
+        return render_empty_state(
+            "正在读取日志",
+            viewport.failure().unwrap_or("正在准备首屏内容…"),
+            app,
+            theme,
+        );
+    };
+    let visible_range = frame.rows.clone();
+    let visible_char_range = &frame.columns;
+    let horizontal_offset = frame.horizontal_offset;
+    let fractional_top = frame.fractional_top;
+    let highlight_prefetch_lines = visible_range
+        .clone()
+        .filter_map(|line_number| {
+            let line = viewport.line_for_highlight(line_number)?;
+            let local = line.local_columns(visible_char_range);
+            let visible_text = visible_log_text_from_raw(&line.text, Some(&local));
             highlight_cache
-                .cached_highlight_line(line.line_number, language, &visible_text.text)
+                .cached_highlight_line(line_number, language, &visible_text.text)
                 .is_none()
-                .then_some((line.line_number, visible_text.text))
+                .then_some((line_number, visible_text.text))
         })
         .collect::<Vec<_>>();
     app.request_log_highlight_prefetch(tab_id, source_id, language, highlight_prefetch_lines, cx);
 
-    let rows = cached_lines
-        .into_iter()
+    let rows = visible_range
         .enumerate()
-        .map(|(slot_offset, line)| {
-            let line_number = first_line_index.saturating_add(slot_offset);
-            let row_offset = line_number.saturating_sub(first_line_index);
+        .map(|(row_offset, line_number)| {
             let top = row_offset as f32 * LOG_VIEWER_ROW_HEIGHT - fractional_top;
             div()
                 .absolute()
@@ -452,31 +537,26 @@ pub(crate) fn render_paged_log(
                 .right(px(0.0))
                 .top(px(top))
                 .h(px(LOG_VIEWER_ROW_HEIGHT))
-                .child(match line {
-                    Some(line) => render_log_line(
-                        app,
-                        theme,
-                        tab_id,
-                        line.line_number,
-                        &line.text,
-                        language,
-                        &highlight_cache,
-                        None,
-                        horizontal_offset,
-                        px(0.0),
-                        line_number_width,
-                        None,
-                        Some(visible_char_range.clone()),
-                        true,
-                        false,
-                        cx,
-                    )
-                    .into_any_element(),
-                    None => {
-                        render_paged_log_placeholder_line(theme, line_number, line_number_width)
-                            .into_any_element()
-                    }
-                })
+                .child(render_log_line(
+                    app,
+                    theme,
+                    tab_id,
+                    line_number,
+                    viewport
+                        .displayed_line(line_number)
+                        .expect("发布前已校验分页视口行数"),
+                    language,
+                    &highlight_cache,
+                    None,
+                    horizontal_offset,
+                    px(0.0),
+                    line_number_width,
+                    None,
+                    Some(visible_char_range.clone()),
+                    true,
+                    false,
+                    cx,
+                ))
                 .into_any_element()
         })
         .collect::<Vec<_>>();
@@ -519,41 +599,23 @@ pub(crate) fn render_paged_log(
             }),
         )
         .children(rows)
+        .when_some(viewport.failure().map(str::to_owned), |view, reason| {
+            view.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .text_color(rgb(theme.warning))
+                    .child(reason),
+            )
+        })
         .children(
             app.log_tab_view_state(tab_id)
-                .map(|state| {
-                    render_paged_scrollbars(app, tab_id, source_id, handle, state, theme, cx)
-                })
+                .map(|state| render_paged_scrollbars(app, tab_id, handle, state, theme, cx))
                 .unwrap_or_default(),
         )
         .child(render_log_selection_autoscroll_sensor(tab_id, cx))
         .into_any_element()
-}
-
-/// 渲染分页日志缓存缺失行的轻量占位，避免首帧为了读取磁盘阻塞 UI。
-pub(crate) fn render_paged_log_placeholder_line(
-    theme: &AppTheme,
-    line_number: usize,
-    line_number_width: f32,
-) -> impl IntoElement + use<> {
-    div()
-        .h(px(LOG_VIEWER_ROW_HEIGHT))
-        .w_full()
-        .flex()
-        .items_center()
-        .text_size(px(12.0))
-        .line_height(px(LOG_VIEWER_ROW_HEIGHT))
-        .text_color(rgb(theme.foreground_muted))
-        .child(
-            div()
-                .w(px(line_number_width))
-                .flex_none()
-                .pr_2()
-                .flex()
-                .justify_end()
-                .child(format!("{}", line_number + 1)),
-        )
-        .child(div().flex_1().truncate().child("正在加载..."))
 }
 
 /// 通过当前 app 状态读取并渲染一个虚拟列表范围。
@@ -606,7 +668,10 @@ pub(crate) fn render_log_line_range(
                 &theme,
                 tab_id,
                 line.line_number,
-                &line.text,
+                &crate::log_io::line_window::LineWindow {
+                    text: line.text,
+                    ..Default::default()
+                },
                 language,
                 &highlight_cache,
                 document_lines.clone(),

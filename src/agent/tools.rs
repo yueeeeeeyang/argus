@@ -619,6 +619,7 @@ mod tests {
             Arc::new(AgentOperationContext {
                 scope: Arc::new(SourceScopeSnapshot {
                     workspace_root: workspace.to_path_buf(),
+                    deferred_roots: Vec::new(),
                     preferred_encoding: "UTF-8".to_string(),
                     sources: Arc::new(Vec::new()),
                     profiles: Arc::new(StdHashMap::<String, LogProfileSnapshot>::new()),

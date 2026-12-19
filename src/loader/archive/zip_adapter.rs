@@ -4,6 +4,7 @@
 //! 作者：Argus 开发团队
 //! 主要功能：打开 ZIP、枚举条目元信息，并按条目读取或流式输出日志内容。
 
+use std::borrow::Cow;
 use std::fs::File;
 use std::io::{Read, Seek};
 use std::path::Path;
@@ -20,7 +21,7 @@ use crate::loader::archive::detector::ArchiveFormat;
 use crate::loader::archive::password::ArchivePasswordError;
 use crate::utils::path::normalize_archive_entry_path;
 
-/// ZIP 适配器，当前只做条目枚举，不读取日志正文。
+/// ZIP 适配器，支持目录枚举与按条目流式读取。
 #[derive(Debug, Default)]
 pub(crate) struct ZipArchiveAdapter;
 
@@ -374,19 +375,16 @@ where
         .map_err(|error| map_zip_error(error, source_label))
         .with_context(|| format!("无法读取 ZIP 第 {index} 个条目：{source_label}"))?;
     Ok(ZipEntryMetadata {
-        path: normalize_archive_entry_path(&zip_entry_display_name(&file)),
+        path: zip_entry_path(file.name(), file.name_raw()),
         is_dir: file.is_dir(),
         encrypted: file.encrypted(),
         unpacked_size: file.size(),
     })
 }
 
-/// 读取 ZIP 条目名；非法名称按有损解码兜底，避免整包枚举因单个条目失败。
-fn zip_entry_display_name<R: std::io::Read + ?Sized>(file: &zip::read::ZipFile<'_, R>) -> String {
-    match file.name() {
-        Ok(name) => name.into_owned(),
-        Err(_) => String::from_utf8_lossy(file.name_raw()).into_owned(),
-    }
+/// 统一快照与完整解压的条目路径；非法名称按有损解码展示，避免单个名称阻止整包枚举。
+pub(super) fn zip_entry_path<'a>(name: Result<Cow<'a, str>, ZipError>, raw: &'a [u8]) -> String {
+    normalize_archive_entry_path(&name.unwrap_or_else(|_| String::from_utf8_lossy(raw)))
 }
 
 /// ZIP 条目在不解密正文时即可获得的元数据。
@@ -467,7 +465,7 @@ where
 }
 
 /// 将已经打开的 ZIP 条目流式输出给调用方。
-fn stream_open_zip_file<R>(
+pub(super) fn stream_open_zip_file<R>(
     file: &mut zip::read::ZipFile<'_, R>,
     normalized_entry_path: &str,
     source_label: &str,
@@ -477,13 +475,21 @@ fn stream_open_zip_file<R>(
 where
     R: Read,
 {
+    // 不能在达到声明长度时提前返回：zip 在最后一次非空缓冲区读到 EOF 时校验 CRC。
+    let mut remaining = file.size();
     loop {
         let read_count = file.read(buffer).with_context(|| {
             format!("无法读取 ZIP 条目内容 {normalized_entry_path}：{source_label}")
         })?;
         if read_count == 0 {
+            if remaining != 0 {
+                bail!("ZIP 条目短于声明长度：{normalized_entry_path}：{source_label}");
+            }
             return Ok(());
         }
+        remaining = remaining.checked_sub(read_count as u64).with_context(|| {
+            format!("ZIP 条目超过声明长度：{normalized_entry_path}：{source_label}")
+        })?;
         consumer(&buffer[..read_count])?;
     }
 }

@@ -21,6 +21,8 @@ use smb2::{
 };
 
 use super::download::DownloadFile;
+use super::sftp_upload::upload_with_progress;
+use super::transfer::{FileTransferProgress, TransferDirection, TransferReporter};
 use super::worker::{WorkerCancellation, WorkerGuard};
 use crate::infra::text_input::TextInputState;
 use crate::remote::connection::{
@@ -82,6 +84,8 @@ pub(crate) struct RemoteFileSessionState {
     pub worker_guard: Option<WorkerGuard>,
     /// 每次重连都会更新，用于拒绝旧 worker 延迟到达的事件。
     pub worker_generation: uuid::Uuid,
+    /// 当前传输的文件、字节和速度；新操作或结束时清除。
+    pub transfer_progress: Option<FileTransferProgress>,
     /// 等待用户确认的主机指纹；没有待确认时为空。
     pub pending_host_key: Option<PendingHostKey>,
     /// 当前 SVN HTTPS 握手等待的证书确认，与普通命令队列独立。
@@ -128,6 +132,7 @@ impl RemoteFileSessionState {
             command_sender: Some(command_sender),
             worker_guard: None,
             worker_generation: uuid::Uuid::new_v4(),
+            transfer_progress: None,
             pending_host_key: None,
             pending_svn_certificate: None,
             current_dir: String::new(),
@@ -301,7 +306,7 @@ pub(crate) struct RepositoryHistoryEntry {
 pub(crate) enum RemoteFileStatus {
     /// 正在连接服务器。
     Connecting,
-    /// 已拿到未知主机指纹，等待用户确认。
+    /// 已拿到待确认的主机指纹，等待用户确认。
     AwaitingHostKey,
     /// HTTPS 证书需要用户显式确认，尚未发送认证信息。
     AwaitingCertificate,
@@ -435,9 +440,9 @@ pub(crate) enum RemoteFileWorkerBackend {
 /// UI 发送给远程文件 worker 的命令。
 #[derive(Clone, Debug)]
 pub(crate) enum RemoteFileCommand {
-    /// 用户确认当前未知主机指纹可信。
+    /// 用户确认当前待确认主机指纹可信。
     TrustHostKey,
-    /// 用户拒绝当前未知主机指纹。
+    /// 用户拒绝当前待确认主机指纹。
     RejectHostKey,
     /// 加载指定目录。
     LoadDirectory(String),
@@ -528,7 +533,7 @@ pub(crate) enum RemoteFileEvent {
         session_id: usize,
         request: SvnCertificateApproval,
     },
-    /// 发现未知主机指纹，需要 UI 弹窗确认。
+    /// 发现未知或已变化的主机指纹，需要 UI 弹窗确认。
     HostKeyVerification {
         /// 会话 ID。
         session_id: usize,
@@ -538,6 +543,8 @@ pub(crate) enum RemoteFileEvent {
         port: u16,
         /// SHA256 指纹。
         fingerprint: String,
+        /// 本次握手使用的原受信指纹；首次连接时为空。
+        previous_fingerprint: Option<String>,
     },
     /// 远程文件通道已连接并完成首次目录读取。
     Connected {
@@ -569,6 +576,11 @@ pub(crate) enum RemoteFileEvent {
         input_value: String,
         /// 可选状态提示，例如 Git 离线缓存警告。
         message: Option<String>,
+    },
+    /// 用户文件上传或下载的字节进度。
+    FileTransferProgress {
+        session_id: usize,
+        progress: FileTransferProgress,
     },
     /// 网络获取或对象索引进度更新。
     TransferProgress {
@@ -879,19 +891,50 @@ fn run_ssh_sftp_worker(
                 anyhow!("SFTP 不支持仓库版本切换"),
             ),
             RemoteFileCommand::UploadFiles { local_paths } => {
-                let result = upload_files(&sftp, &current_dir, &local_paths);
+                let mut progress = file_transfer_reporter(
+                    session_id,
+                    TransferDirection::Upload,
+                    local_paths.len(),
+                    &event_sender,
+                );
+                let result = upload_files(
+                    &sftp,
+                    &current_dir,
+                    &local_paths,
+                    &cancellation,
+                    &mut progress,
+                );
                 send_operation_result(&sftp, &current_dir, session_id, &event_sender, result);
             }
             RemoteFileCommand::DownloadFile {
                 remote_path,
                 local_path,
             } => {
-                let result = download_file(&sftp, &remote_path, &local_path, &cancellation)
-                    .map(|_| format!("已下载 {}", remote_file_name(&remote_path)));
+                let mut progress = file_transfer_reporter(
+                    session_id,
+                    TransferDirection::Download,
+                    1,
+                    &event_sender,
+                );
+                let result = download_file(
+                    &sftp,
+                    &remote_path,
+                    &local_path,
+                    &cancellation,
+                    &mut progress,
+                )
+                .map(|_| format!("已下载 {}", remote_file_name(&remote_path)));
                 send_operation_result_without_refresh(session_id, &event_sender, result);
             }
             RemoteFileCommand::DownloadFiles { entries, local_dir } => {
-                let result = download_files(&sftp, &entries, &local_dir, &cancellation);
+                let mut progress = file_transfer_reporter(
+                    session_id,
+                    TransferDirection::Download,
+                    entries.len(),
+                    &event_sender,
+                );
+                let result =
+                    download_files(&sftp, &entries, &local_dir, &cancellation, &mut progress);
                 send_operation_result_without_refresh(session_id, &event_sender, result);
             }
             RemoteFileCommand::ReadFileContent {
@@ -1018,7 +1061,20 @@ async fn run_smb_worker_async(
                 send_operation_failed(&event_sender, session_id, anyhow!("SMB 不支持仓库版本切换"))
             }
             RemoteFileCommand::UploadFiles { local_paths } => {
-                let result = upload_smb_files(&mut client, &current_dir, &local_paths).await;
+                let mut progress = file_transfer_reporter(
+                    session_id,
+                    TransferDirection::Upload,
+                    local_paths.len(),
+                    &event_sender,
+                );
+                let result = upload_smb_files(
+                    &mut client,
+                    &current_dir,
+                    &local_paths,
+                    &cancellation,
+                    &mut progress,
+                )
+                .await;
                 send_smb_operation_result(
                     &mut client,
                     &current_dir,
@@ -1032,15 +1088,38 @@ async fn run_smb_worker_async(
                 remote_path,
                 local_path,
             } => {
-                let result =
-                    download_smb_file(&mut client, &remote_path, &local_path, &cancellation)
-                        .await
-                        .map(|_| format!("已下载 {}", remote_file_name(&remote_path)));
+                let mut progress = file_transfer_reporter(
+                    session_id,
+                    TransferDirection::Download,
+                    1,
+                    &event_sender,
+                );
+                let result = download_smb_file(
+                    &mut client,
+                    &remote_path,
+                    &local_path,
+                    &cancellation,
+                    &mut progress,
+                )
+                .await
+                .map(|_| format!("已下载 {}", remote_file_name(&remote_path)));
                 send_operation_result_without_refresh(session_id, &event_sender, result);
             }
             RemoteFileCommand::DownloadFiles { entries, local_dir } => {
-                let result =
-                    download_smb_files(&mut client, &entries, &local_dir, &cancellation).await;
+                let mut progress = file_transfer_reporter(
+                    session_id,
+                    TransferDirection::Download,
+                    entries.len(),
+                    &event_sender,
+                );
+                let result = download_smb_files(
+                    &mut client,
+                    &entries,
+                    &local_dir,
+                    &cancellation,
+                    &mut progress,
+                )
+                .await;
                 send_operation_result_without_refresh(session_id, &event_sender, result);
             }
             RemoteFileCommand::ReadFileContent {
@@ -1263,6 +1342,8 @@ async fn upload_smb_files(
     client: &mut SmbShareClient,
     current_dir: &str,
     local_paths: &[PathBuf],
+    cancellation: &WorkerCancellation,
+    progress: &mut TransferReporter,
 ) -> Result<String> {
     if local_paths.is_empty() {
         bail!("未选择要上传的文件");
@@ -1271,6 +1352,7 @@ async fn upload_smb_files(
     // 复用同一块读取缓冲，避免每个分块都新分配并清零 64 KiB。
     let mut chunk_scratch = vec![0_u8; 64 * 1024];
     for local_path in local_paths {
+        cancellation.ensure_active()?;
         let metadata = std::fs::metadata(local_path)
             .with_context(|| format!("无法读取本地文件 {}", local_path.display()))?;
         if !metadata.is_file() {
@@ -1284,31 +1366,49 @@ async fn upload_smb_files(
         let remote_path = remote_child_path(current_dir, &file_name);
         let mut local_file = LocalFile::open(local_path)
             .with_context(|| format!("无法打开本地文件 {}", local_path.display()))?;
-        let mut next_chunk = || read_next_local_chunk(&mut local_file, &mut chunk_scratch);
-        client
+        progress.start_file(&file_name, Some(metadata.len()))?;
+        let mut writer = client
             .client
-            .write_file_streamed(
-                &mut client.tree,
-                &smb_relative_path(&remote_path),
-                &mut next_chunk,
-            )
+            .create_file_writer(&client.tree, &smb_relative_path(&remote_path))
             .await
-            .with_context(|| format!("上传文件失败：{}", local_path.display()))?;
+            .with_context(|| format!("无法写入 SMB 文件 {remote_path}"))?;
+        let transfer: Result<()> = async {
+            loop {
+                cancellation.ensure_active()?;
+                let count = match local_file.read(&mut chunk_scratch) {
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    result => result?,
+                };
+                if count == 0 {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => bail!("远程会话已取消"),
+                    result = writer.write_chunk(&chunk_scratch[..count]) => { result?; }
+                }
+                progress.set_transferred(writer.bytes_written())?;
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = transfer {
+            if let Err(close_error) = writer.abort().await {
+                return Err(
+                    error.context(format!("上传失败且 SMB 写入句柄关闭失败：{close_error}"))
+                );
+            }
+            return Err(error.context(format!("上传文件失败：{}", local_path.display())));
+        }
+        let written = writer
+            .finish()
+            .await
+            .with_context(|| format!("完成 SMB 上传失败：{remote_path}"))?;
+        progress.set_transferred(written)?;
+        progress.finish_file()?;
     }
 
     Ok(format!("已上传 {} 个文件", local_paths.len()))
-}
-
-/// 从本地文件读取下一块上传数据，使用调用方提供的复用缓冲区。
-fn read_next_local_chunk(
-    local_file: &mut LocalFile,
-    scratch: &mut [u8],
-) -> Option<std::result::Result<Vec<u8>, io::Error>> {
-    match local_file.read(scratch) {
-        Ok(0) => None,
-        Ok(read_len) => Some(Ok(scratch[..read_len].to_vec())),
-        Err(error) => Some(Err(error)),
-    }
 }
 
 /// 下载单个 SMB 远程文件到本地路径。
@@ -1317,12 +1417,14 @@ async fn download_smb_file(
     remote_path: &str,
     local_path: &Path,
     cancellation: &WorkerCancellation,
+    progress: &mut TransferReporter,
 ) -> Result<()> {
     let mut download = client
         .client
         .download(&client.tree, &smb_relative_path(remote_path))
         .await
         .with_context(|| format!("无法打开 SMB 文件 {remote_path}"))?;
+    progress.start_file(&remote_file_name(remote_path), Some(download.size()))?;
     let mut local_file = DownloadFile::new(local_path)?;
     loop {
         let chunk = tokio::select! {
@@ -1333,8 +1435,11 @@ async fn download_smb_file(
         let Some(chunk) = chunk else { break };
         let chunk = chunk.with_context(|| format!("下载文件失败：{remote_path}"))?;
         local_file.file().write_all(&chunk)?;
+        progress.advance(chunk.len())?;
     }
-    local_file.commit(cancellation)
+    local_file.commit(cancellation)?;
+    progress.finish_file()?;
+    Ok(())
 }
 
 /// 下载多个 SMB 远程普通文件到本地目录。
@@ -1343,6 +1448,7 @@ async fn download_smb_files(
     entries: &[RemoteFileEntry],
     local_dir: &Path,
     cancellation: &WorkerCancellation,
+    progress: &mut TransferReporter,
 ) -> Result<String> {
     if entries.is_empty() {
         bail!("未选择要下载的文件");
@@ -1361,7 +1467,7 @@ async fn download_smb_files(
         })
         .collect::<Result<Vec<_>>>()?;
     for (entry, local_path) in targets {
-        download_smb_file(client, &entry.path, &local_path, cancellation).await?;
+        download_smb_file(client, &entry.path, &local_path, cancellation, progress).await?;
     }
 
     Ok(format!("已下载 {} 个文件", entries.len()))
@@ -1433,12 +1539,19 @@ async fn delete_smb_entry(client: &mut SmbShareClient, entry: &RemoteFileEntry) 
 }
 
 /// 上传本地普通文件集合到远程当前目录。
-fn upload_files(sftp: &ssh2::Sftp, current_dir: &str, local_paths: &[PathBuf]) -> Result<String> {
+fn upload_files(
+    sftp: &ssh2::Sftp,
+    current_dir: &str,
+    local_paths: &[PathBuf],
+    cancellation: &WorkerCancellation,
+    progress: &mut TransferReporter,
+) -> Result<String> {
     if local_paths.is_empty() {
         bail!("未选择要上传的文件");
     }
 
     for local_path in local_paths {
+        cancellation.ensure_active()?;
         let metadata = std::fs::metadata(local_path)
             .with_context(|| format!("无法读取本地文件 {}", local_path.display()))?;
         if !metadata.is_file() {
@@ -1452,11 +1565,22 @@ fn upload_files(sftp: &ssh2::Sftp, current_dir: &str, local_paths: &[PathBuf]) -
         let remote_path = remote_child_path(current_dir, &file_name);
         let mut local_file = LocalFile::open(local_path)
             .with_context(|| format!("无法打开本地文件 {}", local_path.display()))?;
+        progress.start_file(&file_name, Some(metadata.len()))?;
         let mut remote_file = sftp
             .create(Path::new(&remote_path))
             .with_context(|| format!("无法写入远程文件 {remote_path}"))?;
-        io::copy(&mut local_file, &mut remote_file)
-            .with_context(|| format!("上传文件失败：{}", local_path.display()))?;
+        upload_with_progress(
+            &mut local_file,
+            &mut remote_file,
+            metadata.len(),
+            cancellation,
+            progress,
+        )
+        .with_context(|| format!("上传文件失败：{}", local_path.display()))?;
+        remote_file
+            .close()
+            .with_context(|| format!("完成 SFTP 上传失败：{remote_path}"))?;
+        progress.finish_file()?;
     }
 
     Ok(format!("已上传 {} 个文件", local_paths.len()))
@@ -1468,15 +1592,24 @@ fn download_file(
     remote_path: &str,
     local_path: &Path,
     cancellation: &WorkerCancellation,
+    progress: &mut TransferReporter,
 ) -> Result<()> {
     let mut remote_file = sftp
         .open(Path::new(remote_path))
         .with_context(|| format!("无法打开远程文件 {remote_path}"))?;
+    let total_bytes = remote_file
+        .stat()
+        .with_context(|| format!("无法读取远程文件大小：{remote_path}"))?
+        .size;
+    progress.start_file(&remote_file_name(remote_path), total_bytes)?;
     let mut local_file = DownloadFile::new(local_path)?;
     local_file
-        .copy_from(&mut remote_file, cancellation)
+        .copy_from(&mut remote_file, cancellation, progress)
         .with_context(|| format!("下载文件失败：{remote_path}"))?;
-    local_file.commit(cancellation)
+    remote_file.close().context("关闭 SFTP 下载文件失败")?;
+    local_file.commit(cancellation)?;
+    progress.finish_file()?;
+    Ok(())
 }
 
 /// 下载多个远程普通文件到本地目录。
@@ -1485,6 +1618,7 @@ fn download_files(
     entries: &[RemoteFileEntry],
     local_dir: &Path,
     cancellation: &WorkerCancellation,
+    progress: &mut TransferReporter,
 ) -> Result<String> {
     if entries.is_empty() {
         bail!("未选择要下载的文件");
@@ -1503,7 +1637,7 @@ fn download_files(
         })
         .collect::<Result<Vec<_>>>()?;
     for (entry, local_path) in targets {
-        download_file(sftp, &entry.path, &local_path, cancellation)?;
+        download_file(sftp, &entry.path, &local_path, cancellation, progress)?;
     }
 
     Ok(format!("已下载 {} 个文件", entries.len()))
@@ -1758,6 +1892,24 @@ async fn read_smb_file_preview(
     (file_name, preview_content_from_bytes(buf, truncated))
 }
 
+/// 将独立的传输计数快照转换为当前会话事件；接收端关闭时停止传输并报告错误。
+pub(super) fn file_transfer_reporter(
+    session_id: usize,
+    direction: TransferDirection,
+    file_count: usize,
+    sender: &Sender<RemoteFileEvent>,
+) -> TransferReporter {
+    let sender = sender.clone();
+    TransferReporter::new(direction, file_count, move |progress| {
+        sender
+            .send_blocking(RemoteFileEvent::FileTransferProgress {
+                session_id,
+                progress,
+            })
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "文件传输进度接收端已关闭"))
+    })
+}
+
 /// 发送可恢复的操作失败事件。
 pub(crate) fn send_operation_failed(
     event_sender: &Sender<RemoteFileEvent>,
@@ -1910,7 +2062,7 @@ pub(crate) fn remote_file_name(path: &str) -> String {
         .to_string()
 }
 
-/// 校验主机指纹；未知主机需要等待 UI 发送确认或拒绝命令。
+/// 校验主机指纹；首次连接或指纹变化时，鉴权前必须等待用户明确确认。
 fn verify_host_key(
     session_id: usize,
     ssh: &SshLinkConfig,
@@ -1921,17 +2073,16 @@ fn verify_host_key(
 ) -> Result<()> {
     match trusted_fingerprint {
         Some(expected) if expected == fingerprint => Ok(()),
-        Some(_) => bail!("SSH 主机指纹发生变化，已阻止连接"),
-        None => {
-            send_event_blocking(
-                event_sender,
-                RemoteFileEvent::HostKeyVerification {
+        previous_fingerprint => {
+            event_sender
+                .send_blocking(RemoteFileEvent::HostKeyVerification {
                     session_id,
                     host: ssh.host.clone(),
                     port: ssh.port,
                     fingerprint: fingerprint.to_string(),
-                },
-            );
+                    previous_fingerprint: previous_fingerprint.map(str::to_owned),
+                })
+                .context("无法显示 SSH 主机指纹确认，连接已取消")?;
             loop {
                 match command_receiver.recv() {
                     Ok(RemoteFileCommand::TrustHostKey) => return Ok(()),
@@ -1964,6 +2115,59 @@ pub(crate) fn send_event_blocking(event_sender: &Sender<RemoteFileEvent>, event:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_key_verification_requires_approval_for_new_and_changed_fingerprints() {
+        for previous in [None, Some("SHA256:old"), Some("SHA256:new")] {
+            for command in [
+                Some(RemoteFileCommand::TrustHostKey),
+                Some(RemoteFileCommand::RejectHostKey),
+                Some(RemoteFileCommand::Disconnect),
+                None,
+            ] {
+                let ssh = SshLinkConfig {
+                    host: "ssh.example.test".into(),
+                    ..Default::default()
+                };
+                let (sender, receiver) = mpsc::channel();
+                let (events, received) = async_channel::unbounded();
+                let approved = matches!(command, Some(RemoteFileCommand::TrustHostKey));
+                if let Some(command) = command {
+                    sender.send(command).unwrap();
+                }
+                drop(sender);
+                let result = verify_host_key(7, &ssh, previous, &receiver, &events, "SHA256:new");
+                assert_eq!(result.is_ok(), previous == Some("SHA256:new") || approved);
+                if previous == Some("SHA256:new") {
+                    assert!(received.try_recv().is_err());
+                } else {
+                    assert!(
+                        matches!(received.try_recv().unwrap(), RemoteFileEvent::HostKeyVerification {
+                        session_id: 7, host, port: 22, fingerprint, previous_fingerprint,
+                    } if host == "ssh.example.test" && fingerprint == "SHA256:new" && previous_fingerprint.as_deref() == previous)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn host_key_verification_fails_when_prompt_cannot_be_delivered() {
+        let (sender, receiver) = mpsc::channel();
+        sender.send(RemoteFileCommand::TrustHostKey).unwrap();
+        let (events, received) = async_channel::unbounded();
+        drop(received);
+        let error = verify_host_key(
+            7,
+            &SshLinkConfig::default(),
+            Some("SHA256:old"),
+            &receiver,
+            &events,
+            "SHA256:new",
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("无法显示 SSH 主机指纹确认"));
+    }
 
     /// 验证文件管理标签使用实际后端协议名称，不再统一显示“文件管理”。
     #[test]

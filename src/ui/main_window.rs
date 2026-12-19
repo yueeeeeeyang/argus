@@ -169,6 +169,7 @@ pub(crate) fn render(
     let input_focus_handles = app.ensure_input_focus_handles(cx);
     app.open_next_rdp_certificate_prompt();
     app.update_rdp_view_lifecycle(window, cx);
+    app.clear_inactive_terminal_compositions(window);
     let root_focus_for_track = input_focus_handles.root.clone();
     let root_focus_for_click = input_focus_handles.root.clone();
     if matches!(

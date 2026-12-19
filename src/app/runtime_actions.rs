@@ -249,9 +249,6 @@ impl ArgusApp {
             .filter_map(|source_id| {
                 let node = self.source_registry.node(*source_id)?;
                 let kind = if matches!(node.kind, SourceKind::Directory) {
-                    if !matches!(node.location, SourceLocation::LocalPath(_)) {
-                        return None;
-                    }
                     RuntimeAnalysisTargetKind::Directory
                 } else if node.kind.is_log_candidate()
                     || self.is_source_selectable_for_search_selection(*source_id)

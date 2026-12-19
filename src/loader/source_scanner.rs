@@ -463,11 +463,9 @@ struct LocalScanEntry {
     is_symlink: bool,
 }
 
-/// 提取来源位置的稳定身份路径；物化后全部来源均为本地路径，直接以路径作为身份键。
+/// 以工作目录内的稳定路径作为身份键，按需解压前后保持一致。
 fn identity_path(location: &SourceLocation) -> &Path {
-    match location {
-        SourceLocation::LocalPath(path) => path,
-    }
+    location.path()
 }
 
 /// 已有节点的轻量界面状态；稳定 ID 复用后可继续保留选择和展开体验。

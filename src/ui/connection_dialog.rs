@@ -2,7 +2,7 @@
 //! 创建日期：2026-06-26
 //! 修改日期：2026-10-29
 //! 作者：Argus 开发团队
-//! 主要功能：提供目录与多协议链接表单、共享凭据管理、统一删除确认样式，并展示首次连接主机指纹确认。
+//! 主要功能：提供目录与多协议链接表单、共享凭据管理、统一删除确认样式，并展示首次连接及指纹变化的确认。
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -76,7 +76,9 @@ const CONNECTION_WINDOW_FOOTER_GAP: f32 = 20.0;
 /// 底部操作区高度：上间距 + 操作按钮。
 const CONNECTION_WINDOW_FOOTER_HEIGHT: f32 = CONNECTION_WINDOW_FOOTER_GAP + MODAL_ACTION_HEIGHT;
 /// 主机指纹确认弹窗宽度。
-const HOST_KEY_DIALOG_WIDTH: f32 = 520.0;
+const HOST_KEY_DIALOG_WIDTH: f32 = 600.0;
+/// 指纹变化时同时展示新旧记录、核对提示和保存错误。
+const CHANGED_HOST_KEY_DIALOG_HEIGHT: f32 = 400.0;
 /// 证书元信息较长，正文允许滚动而标题和三个明确操作保持固定。
 const SVN_CERTIFICATE_DIALOG_WIDTH: f32 = 680.0;
 const SVN_CERTIFICATE_DIALOG_HEIGHT: f32 = 580.0;
@@ -768,7 +770,11 @@ pub(crate) fn render(app: &ArgusApp, cx: &mut Context<ArgusApp>) -> impl IntoEle
                 overlay_id: "connection-host-key-dialog-overlay",
                 container_id: "connection-host-key-dialog-container",
                 width: HOST_KEY_DIALOG_WIDTH,
-                height: HOST_KEY_DIALOG_HEIGHT,
+                height: if prompt.previous_fingerprint.is_some() || prompt.error_message.is_some() {
+                    CHANGED_HOST_KEY_DIALOG_HEIGHT
+                } else {
+                    HOST_KEY_DIALOG_HEIGHT
+                },
                 content: render_host_key_prompt(prompt, &theme, cx).into_any_element(),
             },
             theme,
@@ -2400,13 +2406,24 @@ fn render_host_key_prompt(
 ) -> impl IntoElement {
     let reject_prompt = prompt.clone();
     let confirm_prompt = prompt.clone();
+    let has_changed = prompt.previous_fingerprint.is_some();
+    let title = if has_changed {
+        "主机指纹已变化"
+    } else {
+        "确认主机指纹"
+    };
+    let confirm_label = if has_changed {
+        "确认更新并连接"
+    } else {
+        "信任并继续"
+    };
     div()
         .size_full()
         .flex()
         .flex_col()
         .rounded_lg()
         .bg(rgb(theme.content))
-        .child(dialog_header("确认主机指纹", ArgusIcon::Key, theme, cx))
+        .child(dialog_header(title, ArgusIcon::Key, theme, cx))
         .child(
             div()
                 .id("connection-host-key-dialog-scroll")
@@ -2422,19 +2439,28 @@ fn render_host_key_prompt(
                 .text_size(px(13.0))
                 .line_height(px(18.0))
                 .text_color(rgb(theme.foreground))
-                .child(format!(
-                    "{}:{} 首次连接，需要确认主机指纹。",
-                    prompt.host, prompt.port
-                ))
+                .child(format!("目标主机：{}:{}", prompt.host, prompt.port))
+                .when(has_changed, |this| {
+                    this.child(div().text_color(rgb(theme.error)).child(
+                        "主机指纹与已保存记录不一致，连接已暂停。可能是服务器重装或密钥更换，也可能存在中间人攻击。请通过可信渠道核对新指纹后再确认更新。",
+                    ))
+                })
+                .when_some(prompt.previous_fingerprint, |this, previous| {
+                    this.child(div().id("connection-host-key-previous")
+                        .debug_selector(|| "connection-host-key-previous".to_string()).p_3().rounded_sm()
+                        .border_1().border_color(rgb(theme.border))
+                        .child(format!("原指纹：{previous}")))
+                })
                 .child(
-                    div()
+                    div().id("connection-host-key-new")
+                        .debug_selector(|| "connection-host-key-new".to_string())
                         .p_3()
                         .rounded_sm()
                         .border_1()
                         .border_color(rgb(theme.border))
                         .bg(rgb(theme.content))
                         .text_color(rgb(theme.foreground))
-                        .child(prompt.fingerprint),
+                        .child(format!("新指纹：{}", prompt.fingerprint)),
                 ),
         )
         .child(
@@ -2444,8 +2470,14 @@ fn render_host_key_prompt(
                 .pt_5()
                 .pb(px(MODAL_BOTTOM_PADDING))
                 .flex()
-                .justify_end()
+                .flex_col()
                 .gap_2()
+                .when_some(prompt.error_message, |this, error| {
+                    this.child(div().id("connection-host-key-error")
+                        .debug_selector(|| "connection-host-key-error".to_string())
+                        .text_size(px(12.0)).text_color(rgb(theme.error)).child(error))
+                })
+                .child(div().flex().justify_end().gap_2()
                 .child(action_button(
                     "connection-host-key-reject",
                     "拒绝",
@@ -2459,7 +2491,7 @@ fn render_host_key_prompt(
                 ))
                 .child(action_button(
                     "connection-host-key-confirm",
-                    "信任并继续",
+                    confirm_label,
                     true,
                     theme,
                     cx,
@@ -2467,7 +2499,7 @@ fn render_host_key_prompt(
                         app.confirm_connection_host_key_prompt(confirm_prompt.clone());
                         cx.notify();
                     },
-                )),
+                ))),
         )
 }
 

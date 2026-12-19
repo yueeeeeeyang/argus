@@ -5,8 +5,12 @@
 //! 主要功能：提供工作区切换、真实来源树、日志阅读、Jstack/Runtime、AI 日志分析及远程连接状态。
 
 mod assistant_actions;
+#[cfg(test)]
+mod log_pipeline_tests;
 mod log_search_actions;
 mod log_text;
+#[cfg(test)]
+mod paged_drag_tests;
 mod placeholder_data;
 mod remote;
 mod settings_actions;
@@ -76,6 +80,7 @@ use crate::loader::{
 use crate::log_io::log_file_reader::{
     LogFileReader, LogOpenState, LogReaderHandle, OpenLogRequest,
 };
+use crate::log_io::preview::LogPreview;
 use crate::platform::open_with_registration::RegistrationStatus;
 use crate::remote::connection::ConnectionNodeId;
 use crate::remote::remote_file::RemoteFileSessionState;
@@ -99,6 +104,7 @@ use gpui::{
     WindowOptions, point, px, size,
 };
 use gpui::{ScrollHandle, ScrollStrategy, UniformListScrollHandle};
+pub(crate) use log_text::paged_log_horizontal_max_scroll;
 #[cfg(test)]
 use log_text::{log_text_range_for_granularity, merge_log_text_ranges};
 #[cfg(test)]
@@ -249,6 +255,8 @@ pub(crate) struct ArgusApp {
     pub is_source_loading: bool,
     /// 当前来源完整加载的最新进度快照，用于内容区展示正在处理的位置；加载结束后清空。
     pub source_load_progress: Option<crate::loader::SourceTreeScanProgress>,
+    /// 单文件工作副本完成前的只读首屏，不注册为正式日志。
+    pub source_preview: Option<LogPreview>,
     /// 当前来源完整加载的取消令牌；新加载请求到来时取消在途任务。
     pub source_load_cancellation: Option<tokio_util::sync::CancellationToken>,
     /// 来源完整加载 generation，用于丢弃被取消任务的过期结果和进度。
@@ -479,6 +487,7 @@ impl ArgusApp {
             has_loaded_real_sources: false,
             is_source_loading: false,
             source_load_progress: None,
+            source_preview: None,
             source_load_cancellation: None,
             source_load_generation: 0,
             archive_retry_cancellations: HashMap::new(),
@@ -877,10 +886,37 @@ impl ArgusApp {
             default_encoding: self.selected_encoding.clone(),
         };
         let generation = self.next_log_reader_generation(source_id);
+        let task = crate::log_io::log_file_reader::ReaderTask::default();
+        let cancelled = task.0.clone();
+        let preview = self.source_preview.take();
+        let preview_sender = if preview.is_none() {
+            let (sender, receiver) = async_channel::bounded(1);
+            let preview_cancellation = cancelled.clone();
+            cx.spawn(async move |view, cx| {
+                if let Ok(prefix) = receiver.recv().await
+                    && view
+                        .update(cx, |app, cx| {
+                            if app.apply_log_preview(source_id, generation, prefix) {
+                                cx.notify();
+                            }
+                        })
+                        .is_err()
+                {
+                    // 窗口已释放，预览和正式结果都不再有消费者。
+                    preview_cancellation.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            })
+            .detach();
+            Some(sender)
+        } else {
+            None
+        };
         self.log_read_states.insert(
             source_id,
             LogOpenState::Loading {
                 message: format!("正在读取 {}", source_node.location.display_path()),
+                preview,
+                _task: task,
             },
         );
         self.placeholder_notice = format!("正在读取 {}", source_node.label);
@@ -888,7 +924,12 @@ impl ArgusApp {
         cx.spawn(async move |view, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { LogFileReader::open(request) })
+                .spawn(async move {
+                    let handle =
+                        LogFileReader::open_with_preview(request, &cancelled, preview_sender)?;
+                    let viewport = PagedLogViewport::first_page(&handle, source_id, generation)?;
+                    Ok((handle, viewport))
+                })
                 .await;
 
             view.update(cx, |app, cx| {
@@ -900,19 +941,38 @@ impl ArgusApp {
         .detach();
     }
 
+    /// 只接受当前读取任务的首屏，完整结果已经返回时不允许迟到的预览覆盖正文。
+    fn apply_log_preview(&mut self, id: SourceId, generation: usize, prefix: LogPreview) -> bool {
+        if self.log_reader_generations.get(&id) == Some(&generation)
+            && let Some(LogOpenState::Loading { preview, .. }) = self.log_read_states.get_mut(&id)
+        {
+            *preview = Some(prefix);
+            return true;
+        }
+        false
+    }
+
     /// 应用后台日志读取结果，过期 generation 会被丢弃。
     fn apply_log_open_result(
         &mut self,
         source_id: SourceId,
         generation: usize,
-        result: anyhow::Result<LogReaderHandle>,
+        result: anyhow::Result<(LogReaderHandle, PagedLogViewport)>,
     ) {
         if self.log_reader_generations.get(&source_id).copied() != Some(generation) {
             return;
         }
 
         match result {
-            Ok(handle) => {
+            Ok((handle, viewport)) => {
+                if let Some(tab) = self
+                    .tabs
+                    .iter()
+                    .find(|tab| source_id_for_tab_kind(&tab.kind) == Some(source_id))
+                    && let Some(state) = self.log_tab_view_states.get_mut(&tab.id)
+                {
+                    state.paged_viewport = viewport;
+                }
                 let line_count = handle.line_count();
                 let label = handle.label.clone();
                 self.log_read_states
@@ -924,10 +984,10 @@ impl ArgusApp {
                 self.log_read_states.insert(
                     source_id,
                     LogOpenState::Failed {
-                        message: error.to_string(),
+                        message: format!("{error:#}"),
                     },
                 );
-                self.placeholder_notice = format!("日志读取失败：{error}");
+                self.placeholder_notice = format!("日志读取失败：{error:#}");
             }
         }
     }
@@ -1383,95 +1443,46 @@ impl ArgusApp {
         self.log_tab_view_states.get_mut(&tab_id)
     }
 
-    /// 为分页日志当前视口安排后台预取；UI 渲染期只登记请求，不同步读取文件。
-    ///
-    /// 参数说明：
-    /// - `tab_id`：当前日志标签页 ID。
-    /// - `source_id`：日志来源节点 ID，用于避免旧来源预取覆盖新状态。
-    /// - `handle`：日志读取句柄；内部分页缓存通过 `Arc` 共享给后台任务。
-    /// - `first_line_index`：当前视口首行 0 基行号。
-    /// - `visible_rows`：当前视口行容量。
-    /// - `cx`：应用上下文，用于调度后台读取并通知 UI 刷新。
+    /// 为指定标签登记行列视口。渲染线程只取已交付的窗口，缺失区域交给后台读取。
     pub(crate) fn request_paged_log_prefetch(
         &mut self,
         tab_id: usize,
-        source_id: SourceId,
-        handle: LogReaderHandle,
-        first_line_index: usize,
-        visible_rows: usize,
+        handle: &LogReaderHandle,
+        visible: PagedLogPrefetchRequest,
         cx: &mut Context<Self>,
     ) {
         let _span = PerfSpan::new("request_paged_log_prefetch");
-        if !matches!(
-            handle.document(),
-            crate::log_io::log_file_reader::LogDocument::Paged(_)
-        ) || visible_rows == 0
-        {
+        let crate::log_io::log_file_reader::LogDocument::Paged(document) = handle.document() else {
             return;
-        }
-
-        let line_count = handle.line_count();
-        if first_line_index >= line_count {
-            return;
-        }
-
-        let prefetch_start = first_line_index.saturating_sub(visible_rows);
-        let prefetch_end = first_line_index
-            .saturating_add(visible_rows.saturating_mul(2))
-            .min(line_count);
-        let prefetch_count = prefetch_end.saturating_sub(prefetch_start);
-        if prefetch_count == 0 || handle.has_cached_lines(prefetch_start, prefetch_count) {
-            if let Some(state) = self.log_tab_view_states.get_mut(&tab_id) {
-                state.pending_paged_prefetch = None;
-            }
-            return;
-        }
-
+        };
         let Some(state) = self.log_tab_view_states.get_mut(&tab_id) else {
             return;
         };
-        let requested_end = prefetch_start.saturating_add(prefetch_count);
-        if state
-            .pending_paged_prefetch
-            .as_ref()
-            .is_some_and(|pending| {
-                pending.source_id == source_id
-                    && pending.start_line <= prefetch_start
-                    && pending.start_line.saturating_add(pending.max_lines) >= requested_end
-            })
+        // 关闭其他标签或切换窗口也会清理拖动状态，不能让旧手势继续接收中间帧。
+        if self
+            .log_scrollbar_drag
+            .is_none_or(|drag| drag.tab_id != tab_id)
         {
-            return;
+            state.paged_viewport.end_drag();
         }
-
-        state.pending_paged_prefetch = Some(PagedLogPrefetchRequest {
-            source_id,
-            start_line: prefetch_start,
-            max_lines: prefetch_count,
-        });
-
+        let Some(request) = state.paged_viewport.request(visible, document.line_count()) else {
+            return;
+        };
+        let document = document.clone();
+        let rows = request.rows.clone();
+        let columns = request.columns.clone();
         cx.spawn(async move |view, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { handle.lines(prefetch_start, prefetch_count).map(|_| ()) })
+                .spawn(async move { document.viewport(rows, columns) })
                 .await;
 
+            // 标签页关闭后状态随之释放，迟到的窗口不能写入新标签。
             view.update(cx, |app, cx| {
-                if let Some(state) = app.log_tab_view_states.get_mut(&tab_id)
-                    && state
-                        .pending_paged_prefetch
-                        .as_ref()
-                        .is_some_and(|pending| {
-                            pending.source_id == source_id
-                                && pending.start_line == prefetch_start
-                                && pending.max_lines == prefetch_count
-                        })
-                {
-                    state.pending_paged_prefetch = None;
+                if let Some(state) = app.log_tab_view_states.get_mut(&tab_id) {
+                    state.paged_viewport.finish(&request, result);
+                    cx.notify();
                 }
-                if let Err(error) = result {
-                    app.placeholder_notice = format!("分页日志预取失败：{error}");
-                }
-                cx.notify();
             })
             .ok();
         })

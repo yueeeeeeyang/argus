@@ -5,7 +5,7 @@
 //! 主要功能：把多个线程栈日志快照聚合为线程频率矩阵，供主内容区分析页签渲染。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -17,7 +17,7 @@ use crate::log_io::log_file_reader::{LogDocument, LogFileReader, OpenLogRequest}
 
 use super::source_input::collect_analysis_files;
 
-/// Jstack 本地目录递归时识别的普通文本日志扩展名。
+/// Jstack 目录递归时识别的普通文本日志扩展名。
 const JSTACK_TEXT_EXTENSIONS: &[&str] = &["log", "txt", "out", "dump"];
 
 /// Jstack 线程状态，聚合 UI 会按该枚举映射颜色。
@@ -140,7 +140,7 @@ pub(crate) struct JstackSnapshot {
 pub(crate) struct JstackAnalysisTarget {
     /// 来源树节点 ID。
     pub source_id: SourceId,
-    /// 来源位置；工作目录物化后统一为普通文件路径。
+    /// 来源位置；ZIP 成员在读取快照时才解压。
     pub location: SourceLocation,
     /// UI 展示名称。
     pub label: String,
@@ -538,7 +538,7 @@ impl JstackAnalysisResult {
 /// - `targets`：按来源树顺序排列的分析目标。
 /// - `default_encoding`：日志读取兜底编码。
 /// - `loader_config`：目录递归与符号链接策略。
-/// - `cancel_token`：取消标记；置位后在当前文件边界停止，已完成的快照仍然返回。
+/// - `cancel_token`：目录枚举、文件解压和解析均可取消，已完成的快照仍然返回。
 ///
 /// 返回值：可直接供 UI 渲染的频率矩阵结果，`was_cancelled` 标记是否被用户取消。
 pub(crate) fn analyze_jstack_targets(
@@ -558,8 +558,12 @@ pub(crate) fn analyze_jstack_targets(
             was_cancelled = true;
             break;
         }
-        match expand_jstack_target(target, &loader_config) {
-            Ok(mut expanded) => snapshot_targets.append(&mut expanded),
+        match expand_jstack_target(target, &loader_config, &cancel_token) {
+            Ok(Some(mut expanded)) => snapshot_targets.append(&mut expanded),
+            Ok(None) => {
+                was_cancelled = true;
+                break;
+            }
             Err((source_id, label, reason)) => skipped_snapshots.push(JstackSkippedSnapshot {
                 source_id,
                 label,
@@ -573,12 +577,17 @@ pub(crate) fn analyze_jstack_targets(
     let log_range =
         JstackLogRange::from_labels(snapshot_targets.iter().map(|target| target.label.as_str()));
     for target in snapshot_targets {
-        // 取消只在文件边界生效，保证单个快照的解析结果不会被截断成半份。
         if cancel_token.load(Ordering::Relaxed) {
             was_cancelled = true;
             break;
         }
-        match read_jstack_snapshot(target.clone(), &default_encoding) {
+        let result = read_jstack_snapshot(target.clone(), &default_encoding, &cancel_token);
+        // 即使最后一个成员在解压或建立行索引时取消，也不能记为文件损坏。
+        if cancel_token.load(Ordering::Relaxed) {
+            was_cancelled = true;
+            break;
+        }
+        match result {
             Ok(snapshot) if snapshot.samples.is_empty() => {
                 skipped_snapshots.push(JstackSkippedSnapshot {
                     source_id: target.source_id,
@@ -601,42 +610,46 @@ pub(crate) fn analyze_jstack_targets(
     result
 }
 
-/// 展开 Jstack 分析目标；本地目录会递归转换为可读取的纯文本日志列表。
+/// 目录按完整路径展开为独立的快照目标，取消时不发布部分候选。
 fn expand_jstack_target(
     target: JstackAnalysisTarget,
     loader_config: &LoaderConfig,
-) -> std::result::Result<Vec<JstackAnalysisTarget>, (SourceId, String, String)> {
-    let SourceLocation::LocalPath(path) = &target.location;
+    cancel_token: &AtomicBool,
+) -> std::result::Result<Option<Vec<JstackAnalysisTarget>>, (SourceId, String, String)> {
+    let path = target.location.path();
     if !path.is_dir() {
-        return Ok(vec![target]);
+        return Ok(Some(vec![target]));
     }
 
-    collect_jstack_log_files(target.source_id, path, loader_config).map_err(|error| {
+    let Some(files) = collect_analysis_files(
+        &target.location,
+        loader_config.follow_symlinks,
+        is_jstack_candidate_file,
+        cancel_token,
+    )
+    .map_err(|error| {
         (
             target.source_id,
             target.label.clone(),
             format!("读取 Jstack 目录失败：{error}"),
         )
-    })
+    })?
+    else {
+        return Ok(None);
+    };
+    let mut targets = Vec::with_capacity(files.len());
+    for location in files {
+        if cancel_token.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        if let Some(file) = jstack_file_target(target.source_id, location) {
+            targets.push(file);
+        }
+    }
+    Ok(Some(targets))
 }
 
-/// 递归收集本地目录中的 Jstack 纯文本日志；压缩包条目已由完整初始化的来源树展开，目录递归不再重复解析。
-fn collect_jstack_log_files(
-    source_id: SourceId,
-    root: &Path,
-    loader_config: &LoaderConfig,
-) -> Result<Vec<JstackAnalysisTarget>> {
-    Ok(collect_analysis_files(
-        root,
-        loader_config.follow_symlinks,
-        is_jstack_candidate_file,
-    )?
-    .into_iter()
-    .filter_map(|path| jstack_target_for_local_file(source_id, path))
-    .collect())
-}
-
-/// 判断本地文件是否值得作为 Jstack 快照尝试解析。
+/// 判断文件是否值得作为 Jstack 快照尝试解析。
 ///
 /// 压缩包不再进入目录递归候选：来源树加载时已把可展开压缩包枚举为内部条目，
 /// 目录递归若再把压缩包当普通文件读取会得到二进制噪声。
@@ -650,18 +663,18 @@ fn is_jstack_candidate_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// 把本地文件路径转换为 Jstack 分析目标。
-fn jstack_target_for_local_file(
+/// 只从工作路径生成标签，保留成员的真实读取位置。
+fn jstack_file_target(
     source_id: SourceId,
-    path: PathBuf,
+    location: SourceLocation,
 ) -> Option<JstackAnalysisTarget> {
-    let label = path.file_name()?.to_string_lossy().to_string();
+    let label = location.path().file_name()?.to_string_lossy().to_string();
 
     Some(JstackAnalysisTarget {
         source_id,
-        location: SourceLocation::LocalPath(path.clone()),
         label,
-        path: path.display().to_string(),
+        path: location.display_path(),
+        location,
     })
 }
 
@@ -803,13 +816,18 @@ pub(crate) fn build_analysis_result(
 fn read_jstack_snapshot(
     target: JstackAnalysisTarget,
     default_encoding: &str,
+    cancel_token: &AtomicBool,
 ) -> Result<JstackSnapshot> {
-    let handle = LogFileReader::open(OpenLogRequest {
-        location: target.location.clone(),
-        label: target.label.clone(),
-        default_encoding: default_encoding.to_string(),
-    })?;
-    let samples = parse_jstack_document(handle.document())?;
+    let handle = LogFileReader::open_with_preview(
+        OpenLogRequest {
+            location: target.location,
+            label: target.label.clone(),
+            default_encoding: default_encoding.to_string(),
+        },
+        cancel_token,
+        None,
+    )?;
+    let samples = parse_jstack_document(handle.document(), cancel_token)?;
     Ok(JstackSnapshot {
         source_id: target.source_id,
         label: target.label,
@@ -819,13 +837,19 @@ fn read_jstack_snapshot(
 }
 
 /// 按批次读取日志文档并增量解析 Jstack，避免把完整日志拼成一个大字符串。
-fn parse_jstack_document(document: &LogDocument) -> Result<Vec<JstackThreadSample>> {
+fn parse_jstack_document(
+    document: &LogDocument,
+    cancel_token: &AtomicBool,
+) -> Result<Vec<JstackThreadSample>> {
     let mut parser = JstackSnapshotParser::default();
     let line_count = document.line_count();
     let mut start_line = 0_usize;
     const READ_BATCH_LINES: usize = 4096;
 
     while start_line < line_count {
+        if cancel_token.load(Ordering::Relaxed) {
+            anyhow::bail!("已取消 Jstack 分析");
+        }
         let lines = document.lines(start_line, READ_BATCH_LINES)?;
         if lines.is_empty() {
             break;
@@ -2269,8 +2293,11 @@ java.lang.Thread.State: RUNNABLE"#;
             .into_iter()
             .enumerate()
             .map(|(index, label)| {
-                jstack_target_for_local_file(SourceId(index + 1), dir.join(label))
-                    .expect("测试日志路径应包含文件名")
+                jstack_file_target(
+                    SourceId(index + 1),
+                    SourceLocation::LocalPath(dir.join(label)),
+                )
+                .expect("测试日志路径应包含文件名")
             })
             .collect();
 

@@ -35,37 +35,60 @@ impl ArgusApp {
         self.create_ssh_terminal_session(link_id, cx);
     }
 
-    /// 处理终端面板按键：平台快捷键保持本地，其余按键按远端输入模式编码后发送。
-    pub(crate) fn handle_terminal_key(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) {
+    /// 处理终端控制键与快捷键；返回是否消费事件，普通文本交给系统输入法提交。
+    pub(crate) fn handle_terminal_key(
+        &mut self,
+        keystroke: &Keystroke,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let TabKind::SshTerminal { session_id } = self.active_tab_kind() else {
-            return;
+            return false;
         };
+        // 候选态中的回车、退格和方向键由输入法解释，不能提前作为远程命令发送。
+        if self
+            .terminal_sessions
+            .get(&session_id)
+            .is_some_and(|session| !session.composition.text.is_empty())
+        {
+            return false;
+        }
         if keystroke.modifiers.platform {
             match keystroke.key.as_str() {
                 "c" => {
                     self.copy_terminal_selection(session_id, cx);
-                    return;
+                    return true;
                 }
                 "a" => {
                     self.select_all_terminal(session_id);
-                    return;
+                    return true;
                 }
                 "v" => {
                     self.paste_terminal_clipboard(session_id, cx);
-                    return;
+                    return true;
                 }
                 _ => {}
             }
         }
         if keystroke.key == "escape" && self.clear_terminal_selection(session_id) {
-            return;
+            return true;
+        }
+        if keystroke
+            .key_char
+            .as_ref()
+            .is_some_and(|text| !text.chars().any(char::is_control))
+            && !keystroke.modifiers.control
+            && !keystroke.modifiers.platform
+            && !keystroke.modifiers.function
+            && !(keystroke.modifiers.alt && self.config.terminal.option_as_meta)
+        {
+            return false;
         }
         let Some(mode) = self
             .terminal_sessions
             .get(&session_id)
             .map(TerminalSessionState::input_mode)
         else {
-            return;
+            return false;
         };
         let input = TerminalKeyInput {
             key: keystroke.key.as_str(),
@@ -81,6 +104,29 @@ impl ArgusApp {
         };
         if let Some(bytes) = encode_key(&input, mode) {
             self.send_terminal_input(session_id, bytes);
+            return true;
+        }
+        false
+    }
+
+    /// 渲染前清理已离开标签、失焦或断线的候选态，使旧输入法回调失效。
+    pub(crate) fn clear_inactive_terminal_compositions(&mut self, window: &Window) {
+        let active_session = match self.active_tab_kind() {
+            TabKind::SshTerminal { session_id } => Some(session_id),
+            _ => None,
+        };
+        let is_focused = self
+            .input_focus_handles
+            .as_ref()
+            .is_some_and(|handles| handles.terminal.is_focused(window));
+        for session in self.terminal_sessions.values_mut() {
+            if !session.composition.text.is_empty()
+                && (Some(session.id) != active_session
+                    || !is_focused
+                    || session.status != TerminalStatus::Connected)
+            {
+                session.composition.invalidate();
+            }
         }
     }
 
@@ -539,34 +585,6 @@ impl ArgusApp {
         session.resize(rows, cols);
     }
 
-    /// 用户确认当前 SSH 主机指纹可信，并继续后台 worker。
-    pub(crate) fn confirm_terminal_host_key(&mut self, session_id: usize) {
-        let Some((pending, sender)) = self.terminal_sessions.get(&session_id).and_then(|session| {
-            session
-                .pending_host_key
-                .clone()
-                .map(|pending| (pending, session.command_sender.clone()))
-        }) else {
-            self.placeholder_notice = "终端会话不存在".to_string();
-            return;
-        };
-
-        self.config
-            .connections
-            .trust_host_key(&pending.host, pending.port, &pending.fingerprint);
-        self.persist_config_or_report();
-        if let Some(sender) = sender {
-            let _ = sender.send(TerminalCommand::TrustHostKey);
-        }
-        if let Some(session) = self.terminal_sessions.get_mut(&session_id) {
-            session.pending_host_key = None;
-            session.status = TerminalStatus::Connecting;
-            session.message = Some("已信任主机指纹，继续建立 SSH 连接...".to_string());
-        }
-        self.connection_dialog = None;
-        self.placeholder_notice = "已信任 SSH 主机指纹".to_string();
-    }
-
     /// 用户拒绝当前 SSH 主机指纹。
     pub(crate) fn reject_terminal_host_key(&mut self, session_id: usize) {
         let Some(session) = self.terminal_sessions.get_mut(&session_id) else {
@@ -718,7 +736,14 @@ impl ArgusApp {
                 host,
                 port,
                 fingerprint,
-            } => self.apply_terminal_host_key_event(session_id, host, port, fingerprint),
+                previous_fingerprint,
+            } => self.apply_terminal_host_key_event(
+                session_id,
+                host,
+                port,
+                fingerprint,
+                previous_fingerprint,
+            ),
             TerminalEvent::Connected { session_id } => {
                 if let Some(session) = self.terminal_sessions.get_mut(&session_id) {
                     session.status = TerminalStatus::Connected;
@@ -758,13 +783,14 @@ impl ArgusApp {
         }
     }
 
-    /// 应用未知主机指纹事件，并打开确认弹窗。
+    /// 应用未知或已变化的主机指纹事件，并打开确认弹窗。
     fn apply_terminal_host_key_event(
         &mut self,
         session_id: usize,
         host: String,
         port: u16,
         fingerprint: String,
+        previous_fingerprint: Option<String>,
     ) {
         let Some(link_id) = self
             .terminal_sessions
@@ -777,6 +803,7 @@ impl ArgusApp {
             host,
             port,
             fingerprint,
+            previous_fingerprint,
         };
         if let Some(session) = self.terminal_sessions.get_mut(&session_id) {
             session.status = TerminalStatus::AwaitingHostKey;

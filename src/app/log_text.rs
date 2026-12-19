@@ -26,7 +26,9 @@ use crate::infra::text_selection::{
     character_count, slice_character_range, word_range_at,
 };
 use crate::loader::SourceId;
+use crate::log_io::line_window::LineWindow;
 use crate::log_io::log_file_reader::{LogDocument, LogOpenState};
+use crate::ui::log_content_view::paged_display_slice;
 
 impl ArgusApp {
     /// 返回当前是否存在可搜索的日志标签页。
@@ -91,44 +93,6 @@ impl ArgusApp {
         }
     }
 
-    /// 按标签页和行号读取一行日志文本，用于鼠标事件按需命中测试。
-    ///
-    /// 参数说明：
-    /// - `tab_id`：日志标签页 ID。
-    /// - `line_number`：需要读取的 0 基行号。
-    ///
-    /// 返回值：该行原始日志文本；标签不是日志、日志未读取完成或读取失败时返回 `None`。
-    pub(crate) fn log_line_text_for_tab(
-        &self,
-        tab_id: usize,
-        line_number: usize,
-    ) -> Option<String> {
-        let source_id = self.tabs.iter().find_map(|tab| {
-            if tab.id != tab_id {
-                return None;
-            }
-            match tab.kind {
-                TabKind::LogSource { source_id, .. } => Some(source_id),
-                TabKind::Empty
-                | TabKind::JstackAnalysis { .. }
-                | TabKind::RuntimeAnalysis { .. }
-                | TabKind::SshTerminal { .. }
-                | TabKind::RemoteFileManager { .. }
-                | TabKind::RdpSession { .. }
-                | TabKind::Assistant { .. } => None,
-            }
-        })?;
-        let LogOpenState::Ready(handle) = self.log_read_state(source_id)? else {
-            return None;
-        };
-
-        handle
-            .lines(line_number, 1)
-            .ok()
-            .and_then(|mut lines| lines.pop())
-            .map(|line| line.text)
-    }
-
     /// 返回指定日志 tab 当前是否处于文本拖拽选择过程中。
     pub(crate) fn is_log_text_selection_drag_active(&self, tab_id: usize) -> bool {
         self.log_tab_view_states
@@ -162,78 +126,122 @@ impl ArgusApp {
         }
     }
 
-    /// 根据鼠标横坐标和 GPUI 字形布局计算行内字符列。
-    pub(crate) fn log_text_position_from_pointer(
-        &self,
+    /// 与渲染使用同一段文字和横向余量，将字形命中还原为整行显示列。
+    /// 后台尚未到达滑块目标时，按屏幕上仍可见的正文进行命中测试。
+    fn log_pointer_selection(
+        &mut self,
         tab_id: usize,
         line_index: usize,
-        line: &str,
         pointer_x: Pixels,
+        granularity: TextSelectionGranularity,
         window: &mut Window,
-    ) -> LogTextPosition {
-        let Some(state) = self.log_tab_view_state(tab_id) else {
-            return LogTextPosition {
-                line_index,
-                column: 0,
-            };
-        };
-        let active_handle = self.active_log_handle();
-        let line_number_width = log_viewer_line_number_width(
-            active_handle.map(|handle| handle.line_count()).unwrap_or(0),
-        );
-        let horizontal_offset = match active_handle.map(|handle| handle.document()) {
-            Some(LogDocument::Paged(_)) => px(-(state.paged_scroll.left_px as f32)),
-            Some(LogDocument::InMemory(_)) | None => {
-                state
-                    .scroll_handle
-                    .0
-                    .as_ref()
-                    .borrow()
-                    .base_handle
-                    .offset()
-                    .x
+    ) -> Option<LogTextSelection> {
+        let state = self.log_tab_view_state(tab_id)?;
+        let handle = self.active_log_handle()?;
+        let line_number_width = log_viewer_line_number_width(handle.line_count());
+        let (bounds, horizontal_offset, display_line, start_column) = match handle.document() {
+            LogDocument::Paged(_) => {
+                let frame = state.paged_viewport.displayed()?;
+                let line = state.paged_viewport.displayed_line(line_index)?;
+                let bounds = state.paged_viewport_handle.bounds();
+                let (text, start) = paged_display_slice(line, &frame.columns);
+                (bounds, frame.horizontal_offset, text, start)
             }
-        };
-        let bounds = match active_handle.map(|handle| handle.document()) {
-            Some(LogDocument::Paged(_)) => state.paged_viewport_handle.bounds(),
-            Some(LogDocument::InMemory(_)) | None => {
-                state.scroll_handle.0.as_ref().borrow().base_handle.bounds()
+            LogDocument::InMemory(document) => {
+                let scroll = state.scroll_handle.0.as_ref().borrow();
+                let line = document.lines.get(line_index)?;
+                (
+                    scroll.base_handle.bounds(),
+                    scroll.base_handle.offset().x,
+                    log_viewer_display_text(line).into_owned(),
+                    0,
+                )
             }
         };
         let text_relative_x = pointer_x
             - bounds.left()
             - horizontal_offset
             - px(line_number_width + LOG_VIEWER_TEXT_LEFT_PADDING);
-        let display_line = log_viewer_display_text(line);
-        if display_line.is_empty() || text_relative_x <= px(0.0) {
-            return LogTextPosition {
-                line_index,
-                column: 0,
+        let mut column = start_column;
+        if !display_line.is_empty() && text_relative_x > px(0.0) {
+            let mut text_style = window.text_style();
+            text_style.font_family = ARGUS_LOG_FONT_FAMILY.into();
+            text_style.font_size = px(self.log_content_font_size).into();
+            let run = TextRun {
+                len: display_line.len(),
+                font: text_style.font(),
+                color: text_style.color,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
             };
+            let font_size = text_style.font_size.to_pixels(window.rem_size());
+            let shaped_line = window.text_system().shape_line(
+                SharedString::from(display_line.clone()),
+                font_size,
+                &[run],
+                None,
+            );
+            let byte_index = shaped_line.closest_index_for_x(text_relative_x);
+            column += char_column_for_byte_index(&display_line, byte_index);
         }
-
-        let mut text_style = window.text_style();
-        text_style.font_family = ARGUS_LOG_FONT_FAMILY.into();
-        text_style.font_size = px(self.log_content_font_size).into();
-        let run = TextRun {
-            len: display_line.len(),
-            font: text_style.font(),
-            color: text_style.color,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
+        if granularity == TextSelectionGranularity::Character {
+            let position = LogTextPosition { line_index, column };
+            return Some(LogTextSelection {
+                anchor: position,
+                focus: position,
+            });
+        }
+        // 整行选择保留开放的右端，绘制和复制时分别裁到片段及完整正文末尾。
+        if granularity == TextSelectionGranularity::Line {
+            return Some(LogTextSelection {
+                anchor: LogTextPosition {
+                    line_index,
+                    column: 0,
+                },
+                focus: LogTextPosition {
+                    line_index,
+                    column: usize::MAX,
+                },
+            });
+        }
+        let selection = match handle.document() {
+            LogDocument::InMemory(_) => {
+                log_text_range_for_granularity(line_index, &display_line, column, granularity)
+            }
+            LogDocument::Paged(document) => {
+                // 双击词边界可能超出横向窗口，仅在需确认边界时读取原行。
+                let line = state.paged_viewport.displayed_line(line_index)?;
+                let mut local = log_text_range_for_granularity(
+                    line_index,
+                    &line.text,
+                    column.saturating_sub(line.start_column),
+                    granularity,
+                );
+                let last = character_count(&log_viewer_display_text(&line.text));
+                if (local.anchor.column == 0 && line.start_column > 0) || local.focus.column == last
+                {
+                    let full = match document.read_line(line_index) {
+                        Ok(line) => line?,
+                        Err(error) => {
+                            self.placeholder_notice =
+                                format!("读取第 {} 行选词范围失败：{error:#}", line_index + 1);
+                            return None;
+                        }
+                    };
+                    return Some(log_text_range_for_granularity(
+                        line_index,
+                        &full.text,
+                        column,
+                        granularity,
+                    ));
+                }
+                local.anchor.column += line.start_column;
+                local.focus.column += line.start_column;
+                local
+            }
         };
-        let font_size = text_style.font_size.to_pixels(window.rem_size());
-        let shaped_line = window.text_system().shape_line(
-            SharedString::from(display_line.to_string()),
-            font_size,
-            &[run],
-            None,
-        );
-        let byte_index = shaped_line.closest_index_for_x(text_relative_x);
-        let column = char_column_for_byte_index(&display_line, byte_index);
-
-        LogTextPosition { line_index, column }
+        Some(selection)
     }
 
     /// 从指定行和鼠标位置开始选择日志文本，并根据点击次数选择粒度。
@@ -241,16 +249,16 @@ impl ArgusApp {
         &mut self,
         tab_id: usize,
         line_index: usize,
-        line: &str,
         pointer_x: Pixels,
         click_count: usize,
         window: &mut Window,
     ) {
-        let position =
-            self.log_text_position_from_pointer(tab_id, line_index, line, pointer_x, window);
         let granularity = text_selection_granularity_for_click_count(click_count);
-        let anchor_range =
-            log_text_range_for_granularity(line_index, line, position.column, granularity);
+        let Some(anchor_range) =
+            self.log_pointer_selection(tab_id, line_index, pointer_x, granularity, window)
+        else {
+            return;
+        };
         let state = self.log_tab_view_states.entry(tab_id).or_default();
         state.selection = Some(anchor_range.clone());
         state.selection_drag = Some(LogTextSelectionDrag {
@@ -260,24 +268,11 @@ impl ArgusApp {
         state.is_focused = true;
     }
 
-    /// 鼠标拖拽过程中更新日志文本选区。
+    /// 鼠标拖拽过程中按开始时的粒度扩展日志选区。
     pub(crate) fn update_log_text_selection(
         &mut self,
         tab_id: usize,
         line_index: usize,
-        line: &str,
-        pointer_x: Pixels,
-        window: &mut Window,
-    ) {
-        self.update_log_text_selection_by_drag_mode(tab_id, line_index, line, pointer_x, window);
-    }
-
-    /// 鼠标拖拽过程中按开始时的粒度扩展日志选区。
-    pub(crate) fn update_log_text_selection_by_drag_mode(
-        &mut self,
-        tab_id: usize,
-        line_index: usize,
-        line: &str,
         pointer_x: Pixels,
         window: &mut Window,
     ) {
@@ -288,10 +283,11 @@ impl ArgusApp {
         else {
             return;
         };
-        let position =
-            self.log_text_position_from_pointer(tab_id, line_index, line, pointer_x, window);
-        let focus_range =
-            log_text_range_for_granularity(line_index, line, position.column, drag.granularity);
+        let Some(focus_range) =
+            self.log_pointer_selection(tab_id, line_index, pointer_x, drag.granularity, window)
+        else {
+            return;
+        };
         let selection = merge_log_text_ranges(&drag.anchor_range, &focus_range);
         if let Some(state) = self.log_tab_view_states.get_mut(&tab_id) {
             state.selection = Some(selection);
@@ -434,7 +430,14 @@ impl ArgusApp {
                 horizontal_step,
                 max_horizontal,
             );
-            state.paged_scroll.top_px
+            // 下一帧交付前，指针所在行仍属于当前画面。
+            state
+                .paged_viewport
+                .displayed()
+                .map_or(state.paged_scroll.top_px, |frame| {
+                    frame.rows.start as f64 * f64::from(LOG_VIEWER_ROW_HEIGHT)
+                        + f64::from(frame.fractional_top)
+                })
         } else {
             let Some(state) = self.log_tab_view_state(tab_id) else {
                 self.log_selection_autoscroll = None;
@@ -475,9 +478,7 @@ impl ArgusApp {
             .floor() as usize;
         let target_line = target_line.min(line_count.saturating_sub(1));
         let clamped_x = pointer.x.clamp(viewport.left(), viewport.right());
-        if let Some(line_text) = self.log_line_text_for_tab(tab_id, target_line) {
-            self.update_log_text_selection(tab_id, target_line, &line_text, clamped_x, window);
-        }
+        self.update_log_text_selection(tab_id, target_line, clamped_x, window);
         true
     }
 
@@ -547,39 +548,20 @@ impl ArgusApp {
         state.is_focused = true;
     }
 
-    /// 返回指定 tab 中某行的选区字节范围。
+    /// 将按整行显示列保存的选区裁到当前原文片段，返回片段中展开制表符后的字节范围。
     pub(crate) fn log_text_selection_byte_range_for_line(
         &self,
         tab_id: usize,
         line_index: usize,
-        line: &str,
+        line: &LineWindow,
     ) -> Option<std::ops::Range<usize>> {
         let selection = self.log_tab_view_state(tab_id)?.selection.as_ref()?;
-        let (start, end) = selection.normalized();
-        if line_index < start.line_index || line_index > end.line_index {
-            return None;
-        }
-
-        let display_line = log_viewer_display_text(line);
-        let line_char_count = character_count(&display_line);
-        let start_column = if line_index == start.line_index {
-            start.column.min(line_char_count)
-        } else {
-            0
-        };
-        let end_column = if line_index == end.line_index {
-            end.column.min(line_char_count)
-        } else {
-            line_char_count
-        };
-        if start_column == end_column {
-            return None;
-        }
-
-        Some(
-            byte_index_for_character(&display_line, start_column)
-                ..byte_index_for_character(&display_line, end_column),
-        )
+        let columns = selection.columns_on_line(line_index)?;
+        let local = line.local_columns(&columns);
+        let display_line = log_viewer_display_text(&line.text);
+        let start = byte_index_for_character(&display_line, local.start);
+        let end = byte_index_for_character(&display_line, local.end);
+        (start < end).then_some(start..end)
     }
 
     /// 全选当前日志文档，供 `Cmd/Ctrl+A` 使用。
@@ -594,12 +576,13 @@ impl ArgusApp {
         if line_count == 0 {
             return;
         }
-        let last_line_text = handle
-            .lines(line_count.saturating_sub(1), 1)
-            .ok()
-            .and_then(|mut lines| lines.pop())
-            .map(|line| log_viewer_display_text(&line.text).into_owned())
-            .unwrap_or_default();
+        // 分页文档不能为了全选就解码可能跨越数百 MiB 的末行。
+        let last_column = match handle.document() {
+            LogDocument::InMemory(document) => {
+                character_count(&log_viewer_display_text(&document.lines[line_count - 1]))
+            }
+            LogDocument::Paged(_) => usize::MAX,
+        };
         let state = self.log_tab_view_states.entry(tab_id).or_default();
         state.selection = Some(LogTextSelection {
             anchor: LogTextPosition {
@@ -608,7 +591,7 @@ impl ArgusApp {
             },
             focus: LogTextPosition {
                 line_index: line_count - 1,
-                column: character_count(&last_line_text),
+                column: last_column,
             },
         });
         state.selection_drag = None;
@@ -616,49 +599,30 @@ impl ArgusApp {
         self.placeholder_notice = format!("已全选日志文本，共 {line_count} 行");
     }
 
-    /// 返回日志文本当前选中的内容，供复制和搜索关键字预填复用。
-    pub(crate) fn selected_log_text(&self) -> Option<String> {
-        let active_tab = self.active_tab()?;
-        let selection = self.log_tab_view_state(active_tab.id)?.selection.as_ref()?;
-        if selection.is_empty() {
-            return None;
-        }
-        let handle = self.active_log_handle()?;
-        let (start, end) = selection.normalized();
-        if start.line_index >= handle.line_count() {
-            return None;
-        }
-
-        let end_line = end.line_index.min(handle.line_count().saturating_sub(1));
-        let lines = handle
-            .lines(
-                start.line_index,
-                end_line.saturating_sub(start.line_index) + 1,
-            )
-            .ok()?;
-        let mut selected_text = String::new();
-        for displayed_line in lines {
-            if !selected_text.is_empty() {
-                selected_text.push('\n');
-            }
-            let line = log_viewer_display_text(&displayed_line.text).into_owned();
-            let line_char_count = character_count(&line);
-            let start_column = if displayed_line.line_number == start.line_index {
-                start.column.min(line_char_count)
-            } else {
-                0
-            };
-            let end_column = if displayed_line.line_number == end_line {
-                end.column.min(line_char_count)
-            } else {
-                line_char_count
-            };
-            if start_column < end_column {
-                selected_text.push_str(&slice_character_range(&line, start_column..end_column));
+    /// 读取完整选区供搜索预填；读取失败向用户展示实际原因。
+    pub(crate) fn selected_log_text(&mut self) -> Option<String> {
+        match self.read_selected_log_text() {
+            Ok(text) => text,
+            Err(error) => {
+                self.placeholder_notice = format!("读取日志选区失败：{error:#}");
+                None
             }
         }
+    }
 
-        Some(selected_text)
+    /// 复制与搜索预填共用整行坐标，按行读取被选中的列，不依赖当前可见窗口。
+    fn read_selected_log_text(&self) -> anyhow::Result<Option<String>> {
+        let selection = self
+            .active_tab()
+            .and_then(|tab| self.log_tab_view_state(tab.id))
+            .and_then(|state| state.selection.as_ref());
+        let (Some(selection), Some(handle)) = (selection, self.active_log_handle()) else {
+            return Ok(None);
+        };
+        if selection.is_empty() || selection.normalized().0.line_index >= handle.line_count() {
+            return Ok(None);
+        }
+        selected_document_text(handle.document(), selection).map(Some)
     }
 
     /// 复制当前活动日志选区；主窗口快捷键拦截层也会调用该入口，避免 GPUI 子元素焦点丢失时复制失效。
@@ -668,9 +632,16 @@ impl ArgusApp {
 
     /// 将日志文本选区写入系统剪贴板。
     fn copy_log_text_selection(&mut self, cx: &mut Context<Self>) {
-        let Some(selected_text) = self.selected_log_text() else {
-            self.placeholder_notice = "日志文本没有可复制的选区，请先选择文本".to_string();
-            return;
+        let selected_text = match self.read_selected_log_text() {
+            Ok(Some(text)) => text,
+            Ok(None) => {
+                self.placeholder_notice = "日志文本没有可复制的选区，请先选择文本".to_string();
+                return;
+            }
+            Err(error) => {
+                self.placeholder_notice = format!("读取日志选区失败：{error:#}");
+                return;
+            }
         };
 
         let selected_length = character_count(&selected_text);
@@ -772,7 +743,12 @@ impl ArgusApp {
         }
 
         let top_px = match handle.document() {
-            LogDocument::Paged(_) => state.paged_scroll.top_px.max(0.0),
+            LogDocument::Paged(_) => {
+                if let Some(frame) = state.paged_viewport.displayed() {
+                    return frame.rows.start.min(line_count.saturating_sub(1));
+                }
+                state.paged_scroll.top_px.max(0.0)
+            }
             LogDocument::InMemory(_) => {
                 let offset_y = state
                     .scroll_handle
@@ -1005,13 +981,13 @@ impl ArgusApp {
 /// - `viewport_width`：日志视口宽度。
 ///
 /// 返回值：受内容宽度限制的横向最大滚动像素，非负。
-fn paged_log_horizontal_max_scroll(
+pub(crate) fn paged_log_horizontal_max_scroll(
     longest_display_columns: usize,
     font_size: f32,
     line_count: usize,
     viewport_width: f64,
 ) -> f64 {
-    let estimated_char_width = (font_size * 0.62).max(6.0);
+    let estimated_char_width = crate::ui::log_content_view::estimated_log_char_width(font_size);
     let content_width = longest_display_columns as f64 * estimated_char_width as f64
         + f64::from(px(log_viewer_line_number_width(line_count)
             + LOG_VIEWER_TEXT_LEFT_PADDING
@@ -1121,6 +1097,36 @@ fn log_line_marker_jump_probe(
     );
 }
 
+/// 按完整行号拼接选区。跨行时保留空行；超长行只解码实际需要的列，不能把预取边界当作行尾。
+fn selected_document_text(
+    document: &LogDocument,
+    selection: &LogTextSelection,
+) -> anyhow::Result<String> {
+    let (start, end) = selection.normalized();
+    let end_line = end.line_index.min(document.line_count().saturating_sub(1));
+    let mut text = String::new();
+    for number in start.line_index..=end_line {
+        if number > start.line_index {
+            text.push('\n');
+        }
+        let columns = selection.columns_on_line(number).expect("行号已位于选区内");
+        match document {
+            LogDocument::InMemory(memory) => {
+                let line = log_viewer_display_text(&memory.lines[number]);
+                text.push_str(&slice_character_range(&line, columns));
+            }
+            LogDocument::Paged(paged) => {
+                let line = paged
+                    .viewport(number..number + 1, columns.clone())?
+                    .pop()
+                    .ok_or_else(|| anyhow::anyhow!("无法读取选区第 {} 行", number + 1))?;
+                text.push_str(&paged_display_slice(&line, &columns).0);
+            }
+        }
+    }
+    Ok(text)
+}
+
 /// 根据鼠标点击次数返回文本选择粒度。
 pub(crate) fn text_selection_granularity_for_click_count(
     click_count: usize,
@@ -1204,6 +1210,51 @@ fn schedule_log_selection_autoscroll_frame(entity: Entity<ArgusApp>, window: &mu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 超长行横向选区按整行显示列读取，横跨空行和制表符时不能截到当前预取片段。
+    #[test]
+    fn paged_selection_reads_requested_columns_across_windows() {
+        use crate::config::paths::isolated_test_file_path;
+        use crate::log_io::log_file_reader::PagedLogDocument;
+
+        let path = isolated_test_file_path("paged-selection", "window.log");
+        let prefix = "x".repeat(80 * 1024);
+        let content = format!("{prefix}\t汉字\n\n末尾");
+        std::fs::write(&path, &content).expect("应能写入选区样本");
+        let document = LogDocument::Paged(
+            PagedLogDocument::open(path.clone(), "UTF-8".to_string()).expect("应能打开分页日志"),
+        );
+        let mut selection = LogTextSelection {
+            anchor: LogTextPosition {
+                line_index: 2,
+                column: 1,
+            },
+            focus: LogTextPosition {
+                line_index: 0,
+                column: prefix.len() + 2,
+            },
+        };
+        assert_eq!(
+            selected_document_text(&document, &selection).unwrap(),
+            "  汉字\n\n末"
+        );
+        selection.anchor = LogTextPosition {
+            line_index: 0,
+            column: prefix.len() + 5,
+        };
+        assert_eq!(
+            selected_document_text(&document, &selection).unwrap(),
+            "  汉"
+        );
+        selection.anchor.column = 0;
+        selection.focus.column = usize::MAX;
+        assert_eq!(
+            selected_document_text(&document, &selection).unwrap(),
+            format!("{prefix}    汉字")
+        );
+        drop(document);
+        std::fs::remove_file(path).expect("应能清理选区样本");
+    }
 
     /// 构造测试用按键，避免每个用例重复填写无关字段。
     fn test_keystroke(key: &str, modifiers: gpui::Modifiers) -> Keystroke {

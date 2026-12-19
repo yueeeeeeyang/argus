@@ -929,6 +929,8 @@ mod tests {
             source_id,
             LogOpenState::Loading {
                 message: "正在读取".to_string(),
+                preview: None,
+                _task: Default::default(),
             },
         );
 

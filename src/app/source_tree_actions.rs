@@ -10,12 +10,12 @@ use gpui::{PathPromptOptions, SharedString};
 impl ArgusApp {
     /// 判断来源节点是否是可直接另存为的单个文件。
     ///
-    /// 说明：物化后所有来源都是工作目录中的普通文件，目录、加密占位与不支持的节点都不具备
-    /// 单文件语义，因此只有 `LogFile` 且确实指向普通文件时才允许另存。
+    /// ZIP 成员按需解压，普通路径只有 `LogFile` 且确实指向普通文件时才允许另存。
     pub(super) fn source_is_exportable_file(&self, source_id: SourceId) -> bool {
         self.source_registry.node(source_id).is_some_and(|node| {
             node.kind.is_log_candidate()
-                && matches!(&node.location, SourceLocation::LocalPath(path) if path.is_file())
+                && (matches!(node.location, SourceLocation::Zip { .. })
+                    || node.location.path().is_file())
         })
     }
 
@@ -35,8 +35,7 @@ impl ArgusApp {
             self.placeholder_notice = format!("{} 不是可另存的单个文件", node.label);
             return;
         }
-        // 物化后来源位置只有本地路径这一种形态，无需再做分支处理。
-        let SourceLocation::LocalPath(source_path) = node.location.clone();
+        let source = node.location.clone();
         let label = node.label.clone();
 
         let receiver = {
@@ -56,7 +55,7 @@ impl ArgusApp {
                 return;
             };
             view.update(cx, |app, cx| {
-                app.start_source_export(source_path, target_dir, label, cx);
+                app.start_source_export(source, target_dir, label, cx);
                 cx.notify();
             })
             .ok();
@@ -67,7 +66,7 @@ impl ArgusApp {
     /// 在后台把来源文件复制到目标目录，并在完成后报告实际写入位置。
     pub(super) fn start_source_export(
         &mut self,
-        source_path: std::path::PathBuf,
+        source: SourceLocation,
         target_dir: std::path::PathBuf,
         label: String,
         cx: &mut Context<Self>,
@@ -77,7 +76,9 @@ impl ArgusApp {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    crate::loader::export_source_file(&source_path, &target_dir)
+                    source
+                        .prepare(&|| false)
+                        .and_then(|path| crate::loader::export_source_file(path, &target_dir))
                         .map_err(|error| format!("{error:#}"))
                 })
                 .await;
@@ -205,8 +206,8 @@ impl ArgusApp {
         node: &SourceTreeNode,
     ) {
         let source_label = node.location.display_path();
-        let SourceLocation::LocalPath(path) = &node.location;
-        let key = ArchivePasswordKey::root(path.clone());
+        let path = node.location.path();
+        let key = ArchivePasswordKey::root(path.to_owned());
         let error =
             ArchivePasswordError::required(source_label.clone()).with_context(key, source_label);
         self.present_archive_password_prompt(
@@ -225,7 +226,7 @@ impl ArgusApp {
             self.placeholder_notice = "未找到需要密码的压缩包节点".to_string();
             return;
         };
-        let SourceLocation::LocalPath(archive_path) = node.location.clone();
+        let archive_path = node.location.path().to_owned();
         let Some(workspace_root) = self.source_workspace_root.clone() else {
             self.placeholder_notice = "日志工作目录已失效，请重新加载来源后重试".to_string();
             return;
@@ -521,6 +522,15 @@ impl ArgusApp {
         self.request_open_log_content(root_id, cx);
     }
 
+    /// 只有当前批次在等待完整结果时才能显示前缀，失败和来源替换都撤回预览。
+    pub(super) fn apply_source_preview(&mut self, generation: usize, preview: LogPreview) -> bool {
+        if self.source_load_generation != generation || !self.is_source_loading {
+            return false;
+        }
+        self.source_preview = Some(preview);
+        true
+    }
+
     /// 应用后台完整加载结果；过期 generation（已被更新的加载请求取消）直接丢弃。
     pub(crate) fn apply_source_load_result(
         &mut self,
@@ -544,10 +554,18 @@ impl ArgusApp {
                 scan_result.warnings.append(&mut workspace.warnings);
                 if self.apply_load_report(scan_result) {
                     self.apply_source_load_panel_defaults(cx);
-                    self.placeholder_notice = format!(
-                        "{}，已物化 {} 个文件到工作目录",
-                        self.placeholder_notice, workspace.materialized_files
-                    );
+                    if self.source_registry.root_ids().iter().any(|id| {
+                        self.source_registry
+                            .node(*id)
+                            .is_some_and(|root| matches!(root.location, SourceLocation::Zip { .. }))
+                    }) {
+                        self.placeholder_notice.push_str("，ZIP 文件将在使用时解压");
+                    } else {
+                        self.placeholder_notice = format!(
+                            "{}，已物化 {} 个文件到工作目录",
+                            self.placeholder_notice, workspace.materialized_files
+                        );
+                    }
                     self.source_workspace_root = Some(workspace.root);
                     self.source_workspace_lease = Some(workspace.lease);
                 } else {
@@ -563,5 +581,6 @@ impl ArgusApp {
                 self.sync_source_panel_welcome_state();
             }
         }
+        self.source_preview = None;
     }
 }

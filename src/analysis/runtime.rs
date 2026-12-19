@@ -24,7 +24,7 @@ use crate::config::LoaderConfig;
 use crate::loader::{SourceId, SourceLocation};
 use crate::log_io::encoding_detector::decode_log_bytes;
 
-use super::source_input::collect_analysis_files_cancellable;
+use super::source_input::collect_analysis_files;
 
 mod sql_cache;
 use sql_cache::RuntimeSqlCache;
@@ -39,7 +39,7 @@ const MAX_RUNTIME_PARSE_WORKERS: usize = 8;
 pub(crate) enum RuntimeAnalysisTargetKind {
     /// 单个日志文件，可能来自本地或压缩包条目。
     File,
-    /// 本地目录；后台会递归收集其中的 `.log` 文件。
+    /// 本地或 ZIP 目录；后台会递归收集其中的 `.log` 文件。
     Directory,
 }
 
@@ -48,7 +48,7 @@ pub(crate) enum RuntimeAnalysisTargetKind {
 pub(crate) struct RuntimeAnalysisTarget {
     /// 来源树节点 ID；目录递归生成的子文件沿用目录 ID 作为任务上下文。
     pub source_id: SourceId,
-    /// 来源位置，目录仅支持本地路径。
+    /// 来源位置，保留 ZIP 成员的快照及工作路径。
     pub location: SourceLocation,
     /// UI 展示名称。
     pub label: String,
@@ -1157,29 +1157,30 @@ fn expand_runtime_target(
 ) -> std::result::Result<Option<Vec<RuntimeAnalysisTarget>>, (SourceId, String, String)> {
     match target.kind {
         RuntimeAnalysisTargetKind::File => Ok(Some(vec![target])),
-        RuntimeAnalysisTargetKind::Directory => {
-            let SourceLocation::LocalPath(path) = &target.location;
-            collect_runtime_log_files(target.source_id, path, loader_config, cancel_token).map_err(
-                |error| {
-                    (
-                        target.source_id,
-                        target.label.clone(),
-                        format!("读取 Runtime 目录失败：{error}"),
-                    )
-                },
+        RuntimeAnalysisTargetKind::Directory => collect_runtime_log_files(
+            target.source_id,
+            &target.location,
+            loader_config,
+            cancel_token,
+        )
+        .map_err(|error| {
+            (
+                target.source_id,
+                target.label.clone(),
+                format!("读取 Runtime 目录失败：{error}"),
             )
-        }
+        }),
     }
 }
 
-/// 递归收集本地目录中的 `.log` 文件，并保持文件路径字典序稳定。
+/// 按路径顺序收集 `.log` 候选，等文件名解析通过后才由读取线程准备实际内容。
 fn collect_runtime_log_files(
     source_id: SourceId,
-    root: &Path,
+    root: &SourceLocation,
     loader_config: &LoaderConfig,
     cancel_token: &AtomicBool,
 ) -> Result<Option<Vec<RuntimeAnalysisTarget>>> {
-    let Some(paths) = collect_analysis_files_cancellable(
+    let Some(files) = collect_analysis_files(
         root,
         loader_config.follow_symlinks,
         has_log_extension,
@@ -1188,17 +1189,17 @@ fn collect_runtime_log_files(
     else {
         return Ok(None);
     };
-    let mut targets = Vec::with_capacity(paths.len());
-    for path in paths {
+    let mut targets = Vec::with_capacity(files.len());
+    for location in files {
         if cancel_token.load(Ordering::Relaxed) {
             return Ok(None);
         }
-        if let Some(label) = path.file_name() {
+        if let Some(label) = location.path().file_name() {
             targets.push(RuntimeAnalysisTarget {
                 source_id,
                 label: label.to_string_lossy().to_string(),
-                path: path.display().to_string(),
-                location: SourceLocation::LocalPath(path),
+                path: location.display_path(),
+                location,
                 kind: RuntimeAnalysisTargetKind::File,
             });
         }
@@ -1389,7 +1390,7 @@ fn read_runtime_sql_records_from_location(
     cancel_token: &AtomicBool,
 ) -> Result<Vec<RuntimeSqlRecord>> {
     ensure_runtime_not_cancelled(cancel_token)?;
-    let SourceLocation::LocalPath(path) = location;
+    let path = location.prepare(&|| cancel_token.load(Ordering::Relaxed))?;
     match read_runtime_sql_records_from_utf8_file(path, cache, cancel_token) {
         Ok(records) => return Ok(records),
         Err(error)
@@ -2002,7 +2003,7 @@ mod tests {
 
         let targets = collect_runtime_log_files(
             SourceId(7),
-            &dir,
+            &SourceLocation::LocalPath(dir.clone()),
             &LoaderConfig::default(),
             &AtomicBool::new(false),
         )
@@ -2034,10 +2035,14 @@ mod tests {
             ..LoaderConfig::default()
         };
 
-        let targets =
-            collect_runtime_log_files(SourceId(8), &dir, &config, &AtomicBool::new(false))
-                .expect("应能在符号链接回环中完成收集")
-                .expect("收集未被取消");
+        let targets = collect_runtime_log_files(
+            SourceId(8),
+            &SourceLocation::LocalPath(dir.clone()),
+            &config,
+            &AtomicBool::new(false),
+        )
+        .expect("应能在符号链接回环中完成收集")
+        .expect("收集未被取消");
 
         assert_eq!(targets.len(), 1);
         let _ = fs::remove_dir_all(&dir);

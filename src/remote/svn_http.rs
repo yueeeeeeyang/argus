@@ -7,6 +7,7 @@
 use super::download::DownloadFile;
 use super::svn_certificate::SvnCertificateContext;
 use super::svn_tls::{SvnCertificateTrust, SvnTlsSession};
+use super::transfer::TransferReporter;
 use super::worker::WorkerCancellation;
 
 use std::io::Read;
@@ -272,6 +273,7 @@ impl HttpSvnSession {
         revision: u64,
         local_path: &Path,
         cancellation: &WorkerCancellation,
+        progress: &mut TransferReporter,
     ) -> Result<()> {
         cancellation.ensure_active()?;
         let normalized_path = normalize_browse_path(path)?;
@@ -283,7 +285,7 @@ impl HttpSvnSession {
         let response = require_status(response, &[200], "下载 SVN HTTP 文件")?;
         let mut local = DownloadFile::new(local_path)?;
         local
-            .copy_from(&mut response.into_reader(), cancellation)
+            .copy_from(&mut response.into_reader(), cancellation, progress)
             .context("写入 SVN HTTP 下载文件失败")?;
         local.commit(cancellation)
     }
@@ -995,12 +997,14 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let destination = directory.path().join("hello.txt");
         std::fs::write(&destination, b"old").unwrap();
+        let (mut progress, _events) = crate::remote::transfer::test_reporter();
         session
             .download_file(
                 "hello.txt",
                 42,
                 &destination,
                 &WorkerCancellation::default(),
+                &mut progress,
             )
             .unwrap();
         assert_eq!(std::fs::read(&destination).unwrap(), b"hello\n");
@@ -1016,6 +1020,7 @@ mod tests {
 
     #[test]
     fn interrupted_http_download_keeps_original_file() {
+        let (mut progress, _events) = crate::remote::transfer::test_reporter();
         use std::io::{Read as _, Write as _};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -1058,7 +1063,8 @@ mod tests {
                     "report.log",
                     1,
                     &destination,
-                    &WorkerCancellation::default()
+                    &WorkerCancellation::default(),
+                    &mut progress,
                 )
                 .is_err()
         );

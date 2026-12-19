@@ -27,6 +27,8 @@ use crate::theme::AppTheme;
 use crate::ui::components::connection_lost::render_connection_lost_panel;
 use crate::ui::components::scrollbar::{scroll_area_hover_handler, with_scrollbar_visibility};
 
+mod native_input;
+
 /// 终端正文行高。
 pub(crate) const TERMINAL_LINE_HEIGHT: f32 = 18.0;
 /// 终端正文字号。
@@ -132,9 +134,10 @@ pub(crate) fn render(
             cx.notify();
         }))
         .on_key_down(cx.listener(move |app, event: &KeyDownEvent, _, cx| {
-            cx.stop_propagation();
-            app.handle_terminal_key(&event.keystroke, cx);
-            cx.notify();
+            if app.handle_terminal_key(&event.keystroke, cx) {
+                cx.stop_propagation();
+                cx.notify();
+            }
         }))
         .child(render_terminal_body(session, app, window, cx))
         .into_any_element()
@@ -246,6 +249,17 @@ fn render_terminal_body(
                     return;
                 }
                 if app.scroll_terminal_scrollback(session_id, line_delta) {
+                    // 拖拽时滚轮也会移动文字；指针未移动仍需将焦点扩展到新的缓冲区位置。
+                    if app.is_terminal_selection_drag_active(session_id)
+                        && let Some(position) = terminal_position_from_pointer(
+                            app,
+                            session_id,
+                            event.position,
+                            terminal_metrics(window),
+                        )
+                    {
+                        app.update_terminal_selection(session_id, position);
+                    }
                     cx.notify();
                 }
             }),
@@ -425,6 +439,9 @@ fn render_terminal_body(
         } else {
             render_terminal_screen(&snapshot, session_id, metrics, is_terminal_focused, &theme)
                 .into_any_element()
+        })
+        .when(session.status == TerminalStatus::Connected, |this| {
+            this.child(native_input::render(session, &snapshot, metrics, app, cx))
         })
         .when_some(scrollbar_metrics, |this, metrics| {
             this.child(render_terminal_scrollbar(
@@ -731,6 +748,7 @@ fn terminal_selection_column_range_for_row(
     cols: u16,
 ) -> Option<Range<u16>> {
     let selection = selection?;
+    let row = usize::from(row);
     let (start, end) = selection.normalized();
     if row < start.row || row > end.row {
         return None;

@@ -14,6 +14,7 @@ pub(crate) mod registry;
 pub(crate) mod sevenz_adapter;
 pub(crate) mod tar_adapter;
 pub(crate) mod zip_adapter;
+pub(crate) mod zip_snapshot;
 
 pub(crate) use detector::ArchiveFormat;
 pub(crate) use password::{

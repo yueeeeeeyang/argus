@@ -11,57 +11,62 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Result, anyhow};
 
-/// 递归收集满足分析器规则的本地文件，并按完整路径稳定排序。
+use crate::loader::SourceLocation;
+
+/// 按完整路径收集符合分析器规则的文件，保留来源位置供后续按文件读取。
 ///
 /// 参数说明：
-/// - `root`：待遍历的本地目录；非目录会返回错误。
+/// - `root`：待遍历的本地或 ZIP 目录；非目录会返回错误。
 /// - `follow_symlinks`：是否进入符号链接指向的目录或接收其指向的文件。
 /// - `is_candidate`：由 Jstack、Runtime 等分析器提供的候选文件判断规则。
+/// - `cancel_token`：取消后返回 `None`，不交付部分目录结果。
 ///
-/// 返回值：去除符号链接目录回环后的候选文件路径，顺序不依赖文件系统枚举顺序。
+/// ZIP 从快照目录枚举，不能依赖尚未解压的成员在本地存在。
 pub(super) fn collect_analysis_files(
-    root: &Path,
-    follow_symlinks: bool,
-    is_candidate: impl Fn(&Path) -> bool + Copy,
-) -> Result<Vec<PathBuf>> {
-    collect_analysis_files_cancellable(
-        root,
-        follow_symlinks,
-        is_candidate,
-        &AtomicBool::new(false),
-    )?
-    .ok_or_else(|| anyhow!("分析目录遍历被取消"))
-}
-
-/// 可取消的目录收集；取消返回 `None`，不发布部分目录结果。
-pub(super) fn collect_analysis_files_cancellable(
-    root: &Path,
+    root: &SourceLocation,
     follow_symlinks: bool,
     is_candidate: impl Fn(&Path) -> bool + Copy,
     cancel_token: &AtomicBool,
-) -> Result<Option<Vec<PathBuf>>> {
+) -> Result<Option<Vec<SourceLocation>>> {
     if cancel_token.load(Ordering::Relaxed) {
         return Ok(None);
     }
-    if !root.is_dir() {
-        return Err(anyhow!("{} 不是本地目录", root.display()));
+    if !root.path().is_dir() {
+        return Err(anyhow!("{} 不是可读取的目录", root.display_path()));
     }
 
-    let mut paths = Vec::new();
-    let mut visited_dirs = BTreeSet::new();
-    collect_directory_files(
-        root,
-        follow_symlinks,
-        is_candidate,
-        &mut visited_dirs,
-        &mut paths,
-        cancel_token,
-    )?;
-    if cancel_token.load(Ordering::Relaxed) {
-        return Ok(None);
+    let mut files = Vec::new();
+    match root {
+        SourceLocation::LocalPath(path) => {
+            collect_directory_files(
+                path,
+                follow_symlinks,
+                is_candidate,
+                &mut BTreeSet::new(),
+                &mut files,
+                cancel_token,
+            )?;
+            if cancel_token.load(Ordering::Relaxed) {
+                return Ok(None);
+            }
+            files.sort_by(|left, right| left.path().cmp(right.path()));
+        }
+        SourceLocation::Zip { path, workspace } => {
+            // 快照已按完整路径排序。仅收集候选，解码失败由各分析器记在具体文件上。
+            for member in workspace.files_under(path) {
+                if cancel_token.load(Ordering::Relaxed) {
+                    return Ok(None);
+                }
+                if is_candidate(member) {
+                    files.push(SourceLocation::Zip {
+                        path: member.to_owned(),
+                        workspace: workspace.clone(),
+                    });
+                }
+            }
+        }
     }
-    paths.sort();
-    Ok((!cancel_token.load(Ordering::Relaxed)).then_some(paths))
+    Ok((!cancel_token.load(Ordering::Relaxed)).then_some(files))
 }
 
 /// 深度优先遍历单个目录；真实路径集合用于阻断符号链接形成的循环。
@@ -70,7 +75,7 @@ fn collect_directory_files(
     follow_symlinks: bool,
     is_candidate: impl Fn(&Path) -> bool + Copy,
     visited_dirs: &mut BTreeSet<PathBuf>,
-    paths: &mut Vec<PathBuf>,
+    files: &mut Vec<SourceLocation>,
     cancel_token: &AtomicBool,
 ) -> Result<()> {
     if cancel_token.load(Ordering::Relaxed) {
@@ -122,11 +127,11 @@ fn collect_directory_files(
                 follow_symlinks,
                 is_candidate,
                 visited_dirs,
-                paths,
+                files,
                 cancel_token,
             )?;
         } else if file_type.is_file() && is_candidate(&path) {
-            paths.push(path);
+            files.push(SourceLocation::LocalPath(path));
         }
     }
 
@@ -146,8 +151,8 @@ mod tests {
         fs::write(dir.join("a.log"), "").unwrap();
         fs::write(dir.join("b.log"), "").unwrap();
         let cancel = AtomicBool::new(false);
-        let paths = collect_analysis_files_cancellable(
-            &dir,
+        let paths = collect_analysis_files(
+            &SourceLocation::LocalPath(dir.clone()),
             false,
             |_| {
                 cancel.store(true, Ordering::Relaxed);
@@ -165,15 +170,15 @@ mod tests {
     fn directory_collection_distinguishes_empty_failure_and_cancellation() {
         let dir = isolated_test_dir("analysis-source-empty");
         fs::create_dir_all(&dir).unwrap();
-        assert_eq!(
-            collect_analysis_files_cancellable(&dir, false, |_| true, &AtomicBool::new(false))
-                .unwrap(),
-            Some(Vec::new())
-        );
-        let absent = dir.join("missing");
-        assert!(collect_analysis_files(&absent, false, |_| true).is_err());
+        let root = SourceLocation::LocalPath(dir.clone());
+        let files = collect_analysis_files(&root, false, |_| true, &AtomicBool::new(false))
+            .unwrap()
+            .expect("空目录收集成功，不属于取消");
+        assert!(files.is_empty());
+        let absent = SourceLocation::LocalPath(dir.join("missing"));
+        assert!(collect_analysis_files(&absent, false, |_| true, &AtomicBool::new(false)).is_err());
         assert!(
-            collect_analysis_files_cancellable(&absent, false, |_| true, &AtomicBool::new(true))
+            collect_analysis_files(&absent, false, |_| true, &AtomicBool::new(true))
                 .unwrap()
                 .is_none()
         );

@@ -393,6 +393,7 @@ impl ArgusApp {
         self.is_source_loading = true;
         self.source_load_progress = Some(SourceTreeScanProgress::default());
         self.source_load_notice = None;
+        self.source_preview = None;
         // 立即卸载旧日志工作区：新来源加载期间界面进入加载状态，
         // 而不是继续展示即将被替换的过期来源树和日志内容。
         self.source_registry = SourceRegistry::new();
@@ -414,18 +415,52 @@ impl ArgusApp {
         let (progress_sender, progress_receiver) =
             std::sync::mpsc::channel::<SourceTreeScanProgress>();
 
+        // 首屏单独唤醒前台，不等待进度轮询周期，也不把原始字节留在进度队列。
+        let (preview_sender, preview_receiver) = async_channel::bounded(1);
+        let encoding = self.selected_encoding.clone();
+        let preview_cancellation = cancellation.clone();
+        cx.spawn(async move |view, cx| {
+            if let Ok(preview) = preview_receiver.recv().await
+                && view
+                    .update(cx, |app, cx| {
+                        if app.apply_source_preview(load_generation, preview) {
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+            {
+                // 窗口已关闭时停止复制，并由加载器清理临时工作目录。
+                preview_cancellation.cancel();
+            }
+        })
+        .detach();
         cx.spawn(async move |view, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    // 先把来源物化到独立工作目录，再对工作目录做来源树扫描：
-                    // 目录树直接反映工作目录的真实结构，不再枚举压缩包。
-                    let workspace = crate::loader::workspace::materialize_sources(
+                    if let Some(result) = crate::loader::zip_workspace::try_load_zip(
+                        &paths,
+                        &loader_config,
+                        &cancellation,
+                    )? {
+                        return Ok(result);
+                    }
+                    let workspace = crate::loader::workspace::materialize_sources_with_preview(
                         &paths,
                         &loader_config,
                         &archive_passwords,
                         &cancellation,
                         Some(&progress_sender),
+                        |name, bytes, _| {
+                            let preview = crate::log_io::preview::LogPreview::new(
+                                name.to_string_lossy().into_owned(),
+                                &bytes,
+                                &encoding,
+                            );
+                            preview_sender
+                                .try_send(preview)
+                                .map_err(|_| anyhow::anyhow!("日志首屏预览已取消"))
+                        },
                     )?;
                     let mut scan_result = if workspace.roots.is_empty() {
                         SourceTreeScanResult {
@@ -462,11 +497,21 @@ impl ArgusApp {
                 })
                 .await;
 
-            view.update(cx, |app, cx| {
-                app.apply_source_load_result(load_generation, result, cx);
-                cx.notify();
-            })
-            .ok();
+            let pending_root = result
+                .as_ref()
+                .ok()
+                .map(|(workspace, _)| workspace.root.clone());
+            if view
+                .update(cx, |app, cx| {
+                    app.apply_source_load_result(load_generation, result, cx);
+                    cx.notify();
+                })
+                .is_err()
+                && let Some(root) = pending_root
+            {
+                // 加载结束和窗口关闭可能同时发生。未被接管的工作目录必须主动回收。
+                crate::loader::workspace::delete_workspace_best_effort(root);
+            }
         })
         .detach();
 

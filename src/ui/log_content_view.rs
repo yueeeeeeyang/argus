@@ -48,7 +48,7 @@ const LOG_LINE_MARKER_SIZE: f32 = 5.0;
 /// 行号打点距离行号列右侧的间距。
 const LOG_LINE_MARKER_RIGHT: f32 = 5.0;
 /// 首帧视口未测量时的默认渲染行数。
-const DEFAULT_VISIBLE_ROWS: usize = 80;
+pub(crate) const DEFAULT_VISIBLE_ROWS: usize = 80;
 /// 自绘滚动条宽度。
 const LOG_SCROLLBAR_WIDTH: f32 = 5.0;
 /// 自绘滚动条轨道起点一侧的边距；轨道末端按对向滑块占用宽度预留，见 `scrollbar_metrics`。
@@ -138,22 +138,11 @@ pub(crate) fn render(
     )
 }
 
-/// 根据当前内容状态渲染主体区域。
+/// 将当前搜索范围的进度和命中数合并为结果面板标题。
 fn search_progress_text(app: &ArgusApp) -> String {
     let progress = &app.log_search.progress;
     let scope = app.log_search.scope;
-    let progress_part = match scope {
-        crate::search::search_engine::SearchScope::CurrentFile => {
-            format!("行进度 {}/{}", progress.scanned_lines, progress.total_lines)
-        }
-        crate::search::search_engine::SearchScope::Directory
-        | crate::search::search_engine::SearchScope::SelectedFiles => {
-            format!(
-                "文件进度 {}/{}",
-                progress.scanned_files, progress.total_files
-            )
-        }
-    };
+    let progress_part = progress.label(scope);
     let current = progress
         .current_path
         .as_ref()

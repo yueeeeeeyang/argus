@@ -18,6 +18,9 @@ use crate::loader::archive::sevenz_adapter::SevenzArchiveAdapter;
 use crate::loader::archive::tar_adapter::TarArchiveAdapter;
 use crate::loader::archive::zip_adapter::ZipArchiveAdapter;
 
+/// 覆盖所有已注册适配器使用的文件头，包括 TAR 的首个记录块。
+pub(crate) const HEADER_BYTES: usize = 512;
+
 /// ZIP 内置适配器实例；注册表只持有共享引用，避免重复分配。
 static ZIP_ADAPTER: ZipArchiveAdapter = ZipArchiveAdapter;
 /// TAR 内置适配器实例。
@@ -102,16 +105,7 @@ impl ArchiveAdapterRegistry {
             .file_name()
             .and_then(|file_name| file_name.to_str())
             .and_then(|name| self.detect_name(name));
-        let header_format = self.detect_path_by_header(path);
-
-        match header_format {
-            Some(format) if requires_name_confirmation(format) && name_format == Some(format) => {
-                Some(format)
-            }
-            Some(format) if requires_name_confirmation(format) => name_format,
-            Some(format) => Some(format),
-            None => name_format,
-        }
+        self.detect_path_by_header(path).or(name_format)
     }
 
     /// 根据文件名或压缩包内虚拟条目名称识别格式。
@@ -127,16 +121,20 @@ impl ArchiveAdapterRegistry {
     /// 通过文件头识别本地压缩包格式。
     fn detect_path_by_header(&self, path: &Path) -> Option<ArchiveFormat> {
         let mut file = File::open(path).ok()?;
-        let mut header = [0_u8; 512];
+        let mut header = [0_u8; HEADER_BYTES];
         let bytes_read = file.read(&mut header).ok()?;
-        let sample = &header[..bytes_read];
+        self.detect_header(&header[..bytes_read])
+    }
 
+    /// 返回仅凭文件头就能确定的格式。需要扩展名确认的压缩流由调用方按名称判定。
+    pub(crate) fn detect_header(&self, sample: &[u8]) -> Option<ArchiveFormat> {
         self.adapters
             .iter()
             .copied()
             .filter(|adapter| adapter.capabilities().supports_header_detection)
             .find(|adapter| adapter.matches_header(sample))
             .map(|adapter| adapter.capabilities().format)
+            .filter(|format| !requires_name_confirmation(*format))
     }
 }
 

@@ -11,7 +11,6 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, bail};
 use flate2::read::MultiGzDecoder;
@@ -34,6 +33,15 @@ pub(crate) use crate::loader::workspace_lease::WorkspaceLease;
 pub(crate) use crate::loader::workspace_lease::create_leased_workspace;
 use crate::loader::workspace_lease::sweep_workspaces;
 use crate::utils::size_format::format_bytes;
+
+mod preview;
+pub(super) use preview::PrefixCollector;
+use preview::{PrefixPreview, PreviewCallback};
+
+/// 小文件直接等待完整加载，避免短暂显示两次相同内容。
+pub(crate) const PREVIEW_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
+/// 前缀只用于临时预览，不随正文大小增长。
+pub(crate) const PREFIX_BYTES: usize = 256 * 1024;
 
 /// Argus 缓存目录名。
 const ARGUS_CACHE_DIR_NAME: &str = "cache";
@@ -251,6 +259,7 @@ impl EntrySource<'_> {
         target: &Path,
         max_log_bytes: u64,
         cancellation: &CancellationToken,
+        mut preview: Option<PrefixPreview<'_>>,
     ) -> anyhow::Result<()> {
         if cancellation.is_cancelled() {
             bail!("已取消归档提取");
@@ -276,6 +285,9 @@ impl EntrySource<'_> {
                         anyhow::bail!("解压后超过最大日志大小 {max_log_bytes} 字节");
                     }
                     file.write_all(chunk)?;
+                    if let Some(preview) = &mut preview {
+                        preview.record(target, chunk, cancellation)?;
+                    }
                     Ok(())
                 })
             }
@@ -298,6 +310,8 @@ struct WorkspaceMaterializer<'a> {
     cancellation: &'a CancellationToken,
     /// 物化进度上报通道。
     progress: MaterializeProgress<'a>,
+    /// 只交给唯一可自动打开的顶层文件，目录和并行任务不会持有回调。
+    preview: Option<PreviewCallback<'a>>,
     /// 工作目录根。
     root: PathBuf,
     /// 已使用的顶层目录名（小写），避免不同来源根互相覆盖。
@@ -312,6 +326,25 @@ struct WorkspaceMaterializer<'a> {
     warnings: Vec<String>,
 }
 
+/// 不观察预览的物化测试仍使用完整加载流程。
+#[cfg(test)]
+pub(crate) fn materialize_sources(
+    paths: &[PathBuf],
+    config: &LoaderConfig,
+    archive_passwords: &ArchivePasswordStore,
+    cancellation: &CancellationToken,
+    progress: MaterializeProgress<'_>,
+) -> Result<MaterializedWorkspace> {
+    materialize_sources_with_preview(
+        paths,
+        config,
+        archive_passwords,
+        cancellation,
+        progress,
+        |_, _, _| Ok(()),
+    )
+}
+
 /// 把全部来源路径物化到一个新的工作目录；任何致命错误都会回滚整个工作目录。
 ///
 /// 参数说明：
@@ -320,14 +353,17 @@ struct WorkspaceMaterializer<'a> {
 /// - `archive_passwords`：当前进程已授权的归档密码快照。
 /// - `cancellation`：新加载请求到来时中断物化的取消令牌。
 /// - `progress`：可选进度通道，与来源扫描共用同一进度模型。
+/// - `preview`：仅单个大文件或单文件 ZIP 可提前交付文件名、原始前缀和声明大小。
+///   回调失败中止加载。前缀未经完整校验，不能代替最终工作副本。
 ///
 /// 返回值：物化成功时返回工作目录；被取消或发生致命错误时返回 `Err` 且不留残留目录。
-pub(crate) fn materialize_sources(
+pub(crate) fn materialize_sources_with_preview(
     paths: &[PathBuf],
     config: &LoaderConfig,
     archive_passwords: &ArchivePasswordStore,
     cancellation: &CancellationToken,
     progress: MaterializeProgress<'_>,
+    preview: impl FnOnce(PathBuf, Vec<u8>, u64) -> Result<()>,
 ) -> Result<MaterializedWorkspace> {
     let root = unique_workspace_root();
     let lease = create_leased_workspace(&root)?;
@@ -337,6 +373,11 @@ pub(crate) fn materialize_sources(
         passwords: archive_passwords,
         cancellation,
         progress,
+        preview: if paths.len() == 1 {
+            Some(Box::new(preview))
+        } else {
+            None
+        },
         root: root.clone(),
         used_labels: HashSet::from([".argus-scratch".to_string()]),
         files_written: 0,
@@ -441,6 +482,7 @@ pub(crate) fn append_materialize_archive(
         passwords: archive_passwords,
         cancellation,
         progress: None,
+        preview: None,
         root: workspace_root.to_path_buf(),
         used_labels: HashSet::from([".argus-scratch".to_string()]),
         files_written: 0,
@@ -639,6 +681,7 @@ fn stream_entry_to_path(
     display_entry: &str,
     max_log_bytes: u64,
     cancellation: &CancellationToken,
+    preview: Option<PrefixPreview<'_>>,
 ) -> Result<(), MaterializeRootError> {
     if cancellation.is_cancelled() {
         return Err(MaterializeRootError::Cancelled);
@@ -652,7 +695,7 @@ fn stream_entry_to_path(
         })?;
     }
 
-    match source.extract_entry_to_path(entry_path, target, max_log_bytes, cancellation) {
+    match source.extract_entry_to_path(entry_path, target, max_log_bytes, cancellation, preview) {
         Ok(()) => {
             // 兜底校验：适配器无法在包头给出大小时（如 GZIP），按落盘结果判断。
             let produced = fs::metadata(target)
@@ -728,13 +771,9 @@ pub(crate) fn sweep_stale_workspaces() {
     }
 }
 
-/// 生成唯一工作目录根路径（不创建目录）。
-fn unique_workspace_root() -> PathBuf {
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or_default();
-    workspaces_dir().join(format!("argus-{}-{timestamp}", std::process::id()))
+/// 同一进程的并发加载可能落在同一个系统时钟刻度，不能用时间戳区分工作目录租约。
+pub(super) fn unique_workspace_root() -> PathBuf {
+    workspaces_dir().join(format!("argus-{}", uuid::Uuid::new_v4().simple()))
 }
 
 impl WorkspaceMaterializer<'_> {
@@ -822,6 +861,7 @@ impl WorkspaceMaterializer<'_> {
         };
 
         if followed.is_dir() {
+            self.preview = None;
             let mut visited = HashSet::new();
             return self
                 .copy_directory_into(path, label_dir, &mut visited)
@@ -837,7 +877,7 @@ impl WorkspaceMaterializer<'_> {
                     format.label()
                 ));
                 return self
-                    .copy_file_into(path, &label_dir.join(file_name_for(path)))
+                    .copy_file_into(path, &label_dir.join(file_name_for(path)), None)
                     .map_err(MaterializeRootError::Fatal);
             }
             let container = ArchiveContainerContext {
@@ -849,7 +889,8 @@ impl WorkspaceMaterializer<'_> {
             return self.extract_archive(&container, label_dir, Vec::new(), 0);
         }
 
-        self.copy_file_into(path, &label_dir.join(file_name_for(path)))
+        let preview = PrefixPreview::new(self.preview.take(), followed.len());
+        self.copy_file_into(path, &label_dir.join(file_name_for(path)), preview)
             .map_err(MaterializeRootError::Fatal)
     }
 
@@ -929,6 +970,18 @@ impl WorkspaceMaterializer<'_> {
             }
         };
 
+        // 在跳过冲突、超限条目之前判定唯一性，防止多文件包被误判为单文件。
+        // 加密项在枚举时要求口令；即使已有授权也不提前交付解密后的正文。
+        let preview_size = match entries.as_slice() {
+            [entry]
+                if depth == 0
+                    && container.format == ArchiveFormat::Zip
+                    && session_factory.is_some_and(|factory| factory.password.is_none()) =>
+            {
+                entry.unpacked_size
+            }
+            _ => None,
+        };
         let mut written_paths = HashSet::new();
         // 先保留所有原始路径及其祖先，转换后的归档名称不能抢占尚未写入的普通条目。
         let mut output_paths = HashSet::new();
@@ -1072,7 +1125,13 @@ impl WorkspaceMaterializer<'_> {
                 depth,
             );
         }
-        self.extract_plain_entries(plain_jobs, &mut source, session_factory, depth)?;
+        let preview = match (plain_jobs.as_slice(), preview_size) {
+            ([job], Some(size)) if job.target.parent() == Some(dest_dir) => {
+                PrefixPreview::new(self.preview.take(), size)
+            }
+            _ => None,
+        };
+        self.extract_plain_entries(plain_jobs, &mut source, session_factory, depth, preview)?;
         self.extract_nested_entries(
             nested_jobs,
             &mut source,
@@ -1191,6 +1250,7 @@ impl WorkspaceMaterializer<'_> {
                         passwords,
                         cancellation: &cancellation,
                         progress: None,
+                        preview: None,
                         root,
                         used_labels: HashSet::from([".argus-scratch".to_string()]),
                         files_written: 0,
@@ -1258,6 +1318,7 @@ impl WorkspaceMaterializer<'_> {
         source: &mut EntrySource<'_>,
         session_factory: Option<&SessionFactory<'_>>,
         depth: usize,
+        mut preview: Option<PrefixPreview<'_>>,
     ) -> Result<(), MaterializeRootError> {
         if jobs.is_empty() {
             return Ok(());
@@ -1272,7 +1333,13 @@ impl WorkspaceMaterializer<'_> {
         }
 
         for job in jobs {
-            self.stream_entry_to_file(source, &job.entry_path, &job.target, &job.display_entry)?;
+            self.stream_entry_to_file(
+                source,
+                &job.entry_path,
+                &job.target,
+                &job.display_entry,
+                preview.take(),
+            )?;
         }
         Ok(())
     }
@@ -1330,6 +1397,7 @@ impl WorkspaceMaterializer<'_> {
                             &job.display_entry,
                             max_log_bytes,
                             &cancellation,
+                            None,
                         ) {
                             Ok(()) => {}
                             Err(MaterializeRootError::EntrySkipped(error)) => {
@@ -1450,6 +1518,7 @@ impl WorkspaceMaterializer<'_> {
             display_entry,
             self.config.max_log_size_bytes(),
             self.cancellation,
+            None,
         ) {
             Ok(()) => Ok(true),
             Err(MaterializeRootError::EntrySkipped(error)) => {
@@ -1492,6 +1561,7 @@ impl WorkspaceMaterializer<'_> {
             display_entry,
             max_log_bytes,
             self.cancellation,
+            None,
         ) {
             Ok(()) => {}
             Err(MaterializeRootError::EntrySkipped(error)) => {
@@ -1563,6 +1633,7 @@ impl WorkspaceMaterializer<'_> {
         entry_path: &str,
         target: &Path,
         display_entry: &str,
+        preview: Option<PrefixPreview<'_>>,
     ) -> Result<(), MaterializeRootError> {
         let max_log_bytes = self.config.max_log_size_bytes();
         match stream_entry_to_path(
@@ -1572,6 +1643,7 @@ impl WorkspaceMaterializer<'_> {
             display_entry,
             max_log_bytes,
             self.cancellation,
+            preview,
         ) {
             Ok(()) => {
                 self.files_written += 1;
@@ -1590,7 +1662,12 @@ impl WorkspaceMaterializer<'_> {
     }
 
     /// 流式复制普通文件。
-    fn copy_file_into(&mut self, source: &Path, target: &Path) -> Result<()> {
+    fn copy_file_into(
+        &mut self,
+        source: &Path,
+        target: &Path,
+        mut preview: Option<PrefixPreview<'_>>,
+    ) -> Result<()> {
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)
                 .with_context(|| format!("无法创建工作目录：{}", parent.display()))?;
@@ -1607,6 +1684,9 @@ impl WorkspaceMaterializer<'_> {
                 break;
             }
             writer.write_all(&buffer[..read])?;
+            if let Some(preview) = &mut preview {
+                preview.record(target, &buffer[..read], self.cancellation)?;
+            }
         }
         self.files_written += 1;
         if self.files_written.is_multiple_of(PROGRESS_REPORT_INTERVAL) {
@@ -1683,7 +1763,7 @@ impl WorkspaceMaterializer<'_> {
     ) -> Result<()> {
         let Some(format) = detect_archive_format(source).filter(|format| format.is_supported())
         else {
-            return self.copy_file_into(source, target);
+            return self.copy_file_into(source, target, None);
         };
 
         let preferred = target.with_file_name(nested_dir_name_for(&file_name_for(source)));
@@ -1704,12 +1784,12 @@ impl WorkspaceMaterializer<'_> {
                     "目录中的加密压缩包未展开，按原文件保留：{}",
                     source.display()
                 ));
-                self.copy_file_into(source, target)
+                self.copy_file_into(source, target, None)
             }
             Err(MaterializeRootError::EntrySkipped(error)) => {
                 let _ = fs::remove_dir_all(&stem_dir);
                 self.warnings.push(format!("{error}，已跳过"));
-                self.copy_file_into(source, target)
+                self.copy_file_into(source, target, None)
             }
             Err(MaterializeRootError::Cancelled) => Err(anyhow::anyhow!("已取消日志加载")),
             Err(MaterializeRootError::Fatal(error)) => Err(error),
@@ -1787,7 +1867,7 @@ impl WorkspaceMaterializer<'_> {
 
 /// 返回来源根用于顶层目录的基础标签：目录取目录名，普通文件取文件名主干，
 /// 压缩包取去掉全部压缩扩展名的名称。
-fn display_label_for_path(path: &Path) -> String {
+pub(super) fn display_label_for_path(path: &Path) -> String {
     let file_name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -1841,7 +1921,7 @@ fn display_path_for_progress(path: &Path) -> String {
 }
 
 /// 清洗顶层目录名：保留字母数字、中文和 `-_. ()`，其余替换为 `_`。
-fn sanitize_label(label: &str) -> String {
+pub(super) fn sanitize_label(label: &str) -> String {
     let sanitized = label
         .chars()
         .map(|character| {
@@ -1865,7 +1945,7 @@ fn sanitize_label(label: &str) -> String {
 
 /// 把压缩包条目路径清洗为安全的相对路径；含 `..`、控制字符、Windows 盘符/保留名的
 /// 条目返回 `None` 拒绝落盘（zip slip 防护）。绝对路径因按 `/` 拆分自然落入工作目录内。
-fn sanitize_entry_path(raw: &str) -> Option<PathBuf> {
+pub(super) fn sanitize_entry_path(raw: &str) -> Option<PathBuf> {
     let normalized = raw.replace('\\', "/");
     let mut output = PathBuf::new();
     for component in normalized.split('/') {
@@ -1977,6 +2057,31 @@ mod tests {
             None,
         )
         .unwrap()
+    }
+
+    /// 多个来源加载线程即使同时申请，也不能复用同一个目录及其旁路租约。
+    #[test]
+    fn concurrent_loads_reserve_distinct_workspace_names() {
+        const LOADERS: usize = 4;
+        const REQUESTS_PER_LOADER: usize = 256;
+        let start = std::sync::Barrier::new(LOADERS);
+        let names = std::thread::scope(|scope| {
+            let workers = (0..LOADERS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        (0..REQUESTS_PER_LOADER)
+                            .map(|_| unique_workspace_root())
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect::<Vec<_>>();
+            workers
+                .into_iter()
+                .flat_map(|worker| worker.join().unwrap())
+                .collect::<HashSet<_>>()
+        });
+        assert_eq!(names.len(), LOADERS * REQUESTS_PER_LOADER);
     }
 
     /// 同名正文、gzip 和内嵌单文件归档必须保留三份证据，包括并行提升时预留的名称。
@@ -2283,6 +2388,150 @@ mod tests {
         }
         writer.finish().expect("应完成测试 zip");
         path.to_path_buf()
+    }
+
+    /// 两条路径只采集实际写入的原始字节，不为预览截断、转码或替换最终文件。
+    #[test]
+    fn single_file_and_zip_deliver_the_same_bounded_prefix() {
+        let dir = isolated_test_dir("workspace-preview");
+        fs::create_dir_all(&dir).unwrap();
+        let mut bytes = vec![b'x'; PREVIEW_THRESHOLD_BYTES as usize + 1];
+        bytes[..3].copy_from_slice(b"\xef\xbb\xbf");
+        bytes[PREFIX_BYTES - 1..PREFIX_BYTES + 2].copy_from_slice("文".as_bytes());
+        let plain = dir.join("app.log");
+        fs::write(&plain, &bytes).unwrap();
+        let zip = write_test_zip(&dir.join("app.zip"), &[("app.log", &bytes)]);
+        for source in [plain, zip] {
+            let mut received = None;
+            let workspace = materialize_sources_with_preview(
+                &[source],
+                &LoaderConfig::default(),
+                &ArchivePasswordStore::default(),
+                &test_cancellation(),
+                None,
+                |name, prefix, total| {
+                    received = Some((name, prefix, total));
+                    Ok(())
+                },
+            )
+            .unwrap();
+            let (name, prefix, total) = received.unwrap();
+            assert_eq!(name, Path::new("app.log"));
+            assert_eq!(prefix, bytes[..PREFIX_BYTES]);
+            assert_eq!(total, bytes.len() as u64);
+            assert_eq!(fs::read(&workspace.roots[0].path).unwrap(), bytes);
+            fs::remove_dir_all(workspace.root).unwrap();
+        }
+    }
+
+    #[test]
+    fn preview_excludes_small_files_directories_multiple_roots_and_nested_archives() {
+        let dir = isolated_test_dir("workspace-preview-exclusions");
+        let logs = dir.join("logs");
+        fs::create_dir_all(&logs).unwrap();
+        let threshold = PREVIEW_THRESHOLD_BYTES as usize;
+        let bytes = vec![b'x'; threshold + 1];
+        let plain = logs.join("app.log");
+        fs::write(&plain, &bytes).unwrap();
+        let small = dir.join("small.log");
+        fs::write(&small, &bytes[..threshold]).unwrap();
+        let multi = write_test_zip(
+            &dir.join("multi.zip"),
+            &[("app.log", &bytes), ("b.log", b"")],
+        );
+        let folder = write_test_zip(&dir.join("folder.zip"), &[("logs/app.log", &bytes)]);
+        let inner = write_test_zip(&dir.join("inner.zip"), &[("app.log", &bytes)]);
+        let nested = write_test_zip(
+            &dir.join("outer.zip"),
+            &[("inner.zip", &fs::read(inner).unwrap())],
+        );
+        for paths in [
+            vec![small.clone()],
+            vec![plain, small],
+            vec![logs],
+            vec![multi],
+            vec![folder],
+            vec![nested],
+        ] {
+            let workspace = materialize_sources_with_preview(
+                &paths,
+                &LoaderConfig::default(),
+                &ArchivePasswordStore::default(),
+                &test_cancellation(),
+                None,
+                |_, _, _| panic!("该来源不应提前展示日志"),
+            )
+            .unwrap();
+            assert!(workspace.materialized_files > 0);
+            fs::remove_dir_all(workspace.root).unwrap();
+        }
+    }
+
+    #[test]
+    fn preview_cancellation_and_delivery_failure_abort_materialization() {
+        let dir = isolated_test_dir("workspace-cancel-preview");
+        let archive = write_test_zip(
+            &dir.join("large.zip"),
+            &[("log.txt", &vec![b'x'; PREVIEW_THRESHOLD_BYTES as usize + 1])],
+        );
+        for cancel in [true, false] {
+            let cancellation = test_cancellation();
+            let error = materialize_sources_with_preview(
+                std::slice::from_ref(&archive),
+                &LoaderConfig::default(),
+                &ArchivePasswordStore::default(),
+                &cancellation,
+                None,
+                |_, _, _| {
+                    if cancel {
+                        cancellation.cancel();
+                        Ok(())
+                    } else {
+                        bail!("预览接收端关闭")
+                    }
+                },
+            )
+            .unwrap_err();
+            let expected = if cancel {
+                "已取消"
+            } else {
+                "预览接收端关闭"
+            };
+            assert!(format!("{error:#}").contains(expected));
+        }
+    }
+
+    /// 已交付前缀后仍须读到 EOF，不能因早期显示成功而发布损坏的 ZIP。
+    #[test]
+    fn zip_crc_failure_after_preview_rejects_the_workspace() {
+        let dir = isolated_test_dir("workspace-preview-crc");
+        let archive = write_test_zip(
+            &dir.join("large.zip"),
+            &[("app.log", &vec![b'x'; PREVIEW_THRESHOLD_BYTES as usize + 1])],
+        );
+        let mut compressed = fs::read(&archive).unwrap();
+        // 只改中央目录中的 CRC 字段，正文仍可完整解码。
+        const CENTRAL_CRC_OFFSET: usize = 16;
+        let directory = compressed
+            .windows(4)
+            .position(|w| w == b"PK\x01\x02")
+            .unwrap();
+        compressed[directory + CENTRAL_CRC_OFFSET] ^= 1;
+        fs::write(&archive, compressed).unwrap();
+        let mut received = false;
+        let result = materialize_sources_with_preview(
+            &[archive],
+            &LoaderConfig::default(),
+            &ArchivePasswordStore::default(),
+            &test_cancellation(),
+            None,
+            |_, _, _| {
+                received = true;
+                Ok(())
+            },
+        );
+        assert!(received);
+        assert!(result.is_err());
     }
 
     /// 验证条目路径清洗拒绝 zip slip、盘符、控制字符和 Windows 保留名。

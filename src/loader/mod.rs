@@ -12,6 +12,7 @@ pub(crate) mod source_registry;
 pub(crate) mod source_scanner;
 pub(crate) mod workspace;
 mod workspace_lease;
+pub(crate) mod zip_workspace;
 
 pub(crate) use export::export_source_file;
 pub(crate) use log_source::{SourceId, SourceKind, SourceLocation, SourceMetadata, SourceTreeNode};

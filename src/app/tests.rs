@@ -495,7 +495,7 @@ fn save_source_as_writes_file_and_reports_result(cx: &mut gpui::TestAppContext) 
     let app = cx.new(|_| test_app());
     app.update(cx, |app, app_cx| {
         app.start_source_export(
-            source_path.clone(),
+            SourceLocation::LocalPath(source_path.clone()),
             target_dir.clone(),
             "app.log".to_string(),
             app_cx,
@@ -538,7 +538,7 @@ fn save_source_as_reports_failure_for_missing_target_directory(cx: &mut gpui::Te
     let app = cx.new(|_| test_app());
     app.update(cx, |app, app_cx| {
         app.start_source_export(
-            source_path.clone(),
+            SourceLocation::LocalPath(source_path.clone()),
             source_dir.join("does-not-exist"),
             "app.log".to_string(),
             app_cx,
@@ -1124,6 +1124,8 @@ fn form_dialogs_keep_symmetric_vertical_padding(cx: &mut gpui::TestAppContext) {
                 host: "10.0.0.1".to_string(),
                 port: 22,
                 fingerprint: "SHA256:abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG".to_string(),
+                previous_fingerprint: None,
+                error_message: None,
             },
         ));
         app_cx.notify();
@@ -5935,7 +5937,12 @@ fn stale_source_load_result_is_discarded(cx: &mut gpui::TestAppContext) {
         app.source_load_generation = 2;
         app.placeholder_notice = "正在完整加载".to_string();
 
+        let preview = || LogPreview::new("当前".into(), b"current", "UTF-8");
+        assert!(!app.apply_source_preview(1, preview()));
+        assert!(app.source_preview.is_none());
+        assert!(app.apply_source_preview(2, preview()));
         app.apply_source_load_result(1, Err(anyhow::anyhow!("来源树完整扫描已取消")), app_cx);
+        assert_eq!(app.source_preview.as_ref().unwrap().rows[0], "current");
         assert!(app.is_source_loading, "过期取消结果不得归位加载态");
         assert_eq!(app.placeholder_notice, "正在完整加载");
 
@@ -5943,6 +5950,8 @@ fn stale_source_load_result_is_discarded(cx: &mut gpui::TestAppContext) {
         assert!(!app.is_source_loading);
         assert!(app.placeholder_notice.contains("磁盘读取失败"));
         assert!(app.source_load_cancellation.is_none());
+        assert!(app.source_preview.is_none());
+        assert!(!app.apply_source_preview(2, preview()));
     });
 }
 
@@ -6830,15 +6839,32 @@ fn reopened_log_rejects_old_reader_result() {
         let mut app = app_with_placeholder_sources();
         let source_id = source_id_by_label(&app, "app.log");
         let old_generation = app.next_log_reader_generation(source_id);
+        let old_task = crate::log_io::log_file_reader::ReaderTask::default();
+        let cancelled = old_task.0.clone();
+        app.log_read_states.insert(
+            source_id,
+            LogOpenState::Loading {
+                message: "旧读取".into(),
+                preview: None,
+                _task: old_task,
+            },
+        );
         reset(&mut app);
+        assert!(cancelled.load(std::sync::atomic::Ordering::Relaxed));
         let new_generation = app.next_log_reader_generation(source_id);
         assert_ne!(old_generation, new_generation);
         app.log_read_states.insert(
             source_id,
             LogOpenState::Loading {
                 message: "新读取".into(),
+                preview: None,
+                _task: Default::default(),
             },
         );
+        let preview = || LogPreview::new("当前".into(), b"current", "UTF-8");
+        assert!(!app.apply_log_preview(source_id, old_generation, preview()));
+        assert!(app.apply_log_preview(source_id, new_generation, preview()));
+        assert!(app.active_log_handle().is_none());
         app.apply_log_open_result(
             source_id,
             old_generation,
@@ -6856,6 +6882,7 @@ fn reopened_log_rejects_old_reader_result() {
         assert!(
             matches!(&app.log_read_states[&source_id], LogOpenState::Failed { message } if message == "当前读取失败")
         );
+        assert!(!app.apply_log_preview(source_id, new_generation, preview()));
     }
 }
 

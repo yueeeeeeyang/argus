@@ -142,6 +142,8 @@ pub(crate) struct LogProfileSnapshot {
 pub(crate) struct SourceScopeSnapshot {
     /// 当前日志工作目录根；全部工具执行都被限制在该目录内。
     pub workspace_root: PathBuf,
+    /// 归档尚未展开时只记录入口，开始会话后由阻塞线程准备整个授权目录。
+    pub deferred_roots: Vec<crate::loader::SourceLocation>,
     /// 用户选择的兜底解码编码；read_file 按来源检测优先。
     pub preferred_encoding: String,
     /// 可作为日志打开的已加载叶子节点。
@@ -151,6 +153,14 @@ pub(crate) struct SourceScopeSnapshot {
 }
 
 impl SourceScopeSnapshot {
+    /// 模型工具可以按真实路径访问任意已加载文件，准备失败时禁止发布不完整范围。
+    pub(crate) fn prepare_workspace(&self, cancellation: &CancellationToken) -> anyhow::Result<()> {
+        for root in &self.deferred_roots {
+            root.prepare(&|| cancellation.is_cancelled())?;
+        }
+        Ok(())
+    }
+
     /// 固化来源注册表中的全部已加载根；智能助手按全来源范围工作。
     pub(crate) fn from_all_loaded_roots(
         registry: &SourceRegistry,
@@ -214,6 +224,12 @@ impl SourceScopeSnapshot {
         profile_snapshots.retain(|profile_id, _| matched_profile_ids.contains(profile_id.as_str()));
         Ok(Self {
             workspace_root: workspace_root.to_path_buf(),
+            deferred_roots: root_ids
+                .iter()
+                .filter_map(|id| registry.node(*id))
+                .filter(|root| matches!(root.location, crate::loader::SourceLocation::Zip { .. }))
+                .map(|root| root.location.clone())
+                .collect(),
             preferred_encoding: preferred_encoding.to_string(),
             sources: Arc::new(sources),
             profiles: Arc::new(profile_snapshots),

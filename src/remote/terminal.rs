@@ -22,6 +22,7 @@ use crate::infra::text_selection::{
 };
 use crate::remote::connection::{ConnectionLinkConfig, ConnectionNodeId, SshLinkConfig};
 use crate::remote::ssh::{authenticate_ssh_session, connect_ssh_session};
+use crate::remote::terminal_composition::TerminalComposition;
 use crate::remote::terminal_input::{
     TerminalInputMode, TerminalMouseButton, TerminalMouseEncoding, TerminalMouseMode,
 };
@@ -70,7 +71,7 @@ pub(crate) struct TerminalSessionState {
     scrollbar_drag_cursor_offset: Option<f32>,
     /// 终端正文视口句柄，用于元素化渲染时读取可用尺寸和鼠标局部坐标。
     pub viewport_scroll: ScrollHandle,
-    /// 当前终端文本选区；行列坐标均基于当前可见屏幕。
+    /// 当前终端文本选区；行号从最早保留的历史行起算，不随视口滚动变化。
     pub selection: Option<TerminalTextSelection>,
     /// 鼠标拖拽中的终端文本选区锚点与粒度；没有拖拽时为空。
     selection_drag: Option<TerminalSelectionDrag>,
@@ -78,6 +79,8 @@ pub(crate) struct TerminalSessionState {
     pub message: Option<String>,
     /// 最近一次上报给远端的焦点状态；`None` 表示尚未上报过。
     pub reported_focus: Option<bool>,
+    /// 系统输入法尚未提交的候选文本，不进入远端 PTY。
+    pub composition: TerminalComposition,
     /// 已转发按下事件到远端的鼠标按钮；释放事件据此决定是否回发。
     pub forwarded_mouse_button: Option<TerminalMouseButton>,
 }
@@ -113,6 +116,7 @@ impl TerminalSessionState {
             selection_drag: None,
             message: Some("正在建立 SSH 连接...".to_string()),
             reported_focus: None,
+            composition: TerminalComposition::default(),
             forwarded_mouse_button: None,
         }
     }
@@ -165,7 +169,22 @@ impl TerminalSessionState {
     /// 应答必须紧随触发它的输出发送：远端程序在等待答复（DSR/DA/DECRQM 等）超时后
     /// 会降级按键协议或功能探测，导致行为与真实终端不一致。
     pub(crate) fn process_output(&mut self, bytes: &[u8]) {
+        let was_alternate = self.parser.screen().alternate_screen();
+        let previous_history = self.parser.screen().scrollback_len();
         self.parser.process(bytes);
+        let discarded_rows = std::mem::take(&mut self.parser.callbacks_mut().discarded_rows);
+        if was_alternate != self.parser.screen().alternate_screen()
+            || self
+                .parser
+                .screen()
+                .scrollback_len()
+                .saturating_add(discarded_rows)
+                < previous_history
+        {
+            self.clear_selection();
+        } else if discarded_rows > 0 {
+            self.trim_discarded_selection(discarded_rows);
+        }
         self.refresh_max_scrollback_offset();
         let replies = std::mem::take(&mut self.parser.callbacks_mut().pending_replies);
         if !replies.is_empty()
@@ -226,7 +245,7 @@ impl TerminalSessionState {
             scrollback_offset,
             max_scrollback_offset: self.max_scrollback_offset,
             lines,
-            selection: self.selection,
+            selection: self.visible_selection(),
             runs,
         }
     }
@@ -373,11 +392,11 @@ impl TerminalSessionState {
             return false;
         }
         self.selection = Some(TerminalTextSelection {
-            anchor: TerminalGridPosition { row: 0, col: 0 },
-            focus: TerminalGridPosition {
+            anchor: self.buffer_position(TerminalGridPosition { row: 0, col: 0 }),
+            focus: self.buffer_position(TerminalGridPosition {
                 row: self.rows.saturating_sub(1),
                 col: self.cols,
-            },
+            }),
         });
         self.selection_drag = None;
         true
@@ -387,8 +406,20 @@ impl TerminalSessionState {
     pub(crate) fn selected_text(&self) -> Option<String> {
         let selection = self.selection.filter(|selection| !selection.is_empty())?;
         let (start, end) = selection.normalized();
-        let screen = self.parser.screen();
-        let text = screen.contents_between(start.row, start.col, end.row, end.col);
+        // 复制时才克隆有界缓冲区并逐行读取，避免滚动视口改变选区或每帧复制整段历史。
+        let mut screen = self.parser.screen().clone();
+        let history = screen.scrollback_len();
+        let mut text = String::new();
+        for row in start.row..=end.row {
+            screen.set_scrollback(history.saturating_sub(row));
+            let visible_row = row.saturating_sub(history) as u16;
+            let start_col = if row == start.row { start.col } else { 0 };
+            let end_col = if row == end.row { end.col } else { self.cols };
+            text.push_str(&screen.contents_between(visible_row, start_col, visible_row, end_col));
+            if row < end.row && !screen.row_wrapped(visible_row) {
+                text.push('\n');
+            }
+        }
         (!text.is_empty()).then_some(text)
     }
 
@@ -426,6 +457,62 @@ impl TerminalSessionState {
     pub(crate) fn max_scrollback_offset(&self) -> usize {
         self.max_scrollback_offset
     }
+    /// 将鼠标命中的视口行转换为包含回滚历史的缓冲区行。
+    fn buffer_position(&self, position: TerminalGridPosition) -> TerminalBufferPosition {
+        let screen = self.parser.screen();
+        TerminalBufferPosition {
+            row: screen.scrollback_len() - screen.scrollback() + usize::from(position.row),
+            col: position.col,
+        }
+    }
+
+    /// 绘制时才裁剪到可见行；离屏端点始终保留在会话选区中。
+    fn visible_selection(&self) -> Option<TerminalTextSelection> {
+        let (start, end) = self.selection?.normalized();
+        let top = self
+            .buffer_position(TerminalGridPosition { row: 0, col: 0 })
+            .row;
+        let bottom = top + usize::from(self.rows) - 1;
+        if end.row < top || start.row > bottom {
+            return None;
+        }
+        Some(TerminalTextSelection {
+            anchor: TerminalBufferPosition {
+                row: start.row.saturating_sub(top),
+                col: if start.row < top { 0 } else { start.col },
+            },
+            focus: TerminalBufferPosition {
+                row: end.row.min(bottom) - top,
+                col: if end.row > bottom { self.cols } else { end.col },
+            },
+        })
+    }
+
+    /// 历史达到容量时只裁掉被淘汰的部分，不能让选区悄悄指向其他行。
+    fn trim_discarded_selection(&mut self, discarded: usize) {
+        fn trim(selection: &mut TerminalTextSelection, discarded: usize) {
+            for position in [&mut selection.anchor, &mut selection.focus] {
+                if position.row < discarded {
+                    position.col = 0;
+                }
+                position.row = position.row.saturating_sub(discarded);
+            }
+        }
+        if self
+            .selection
+            .is_some_and(|selection| selection.normalized().1.row < discarded)
+        {
+            self.clear_selection();
+            return;
+        }
+        if let Some(selection) = &mut self.selection {
+            trim(selection, discarded);
+        }
+        if let Some(drag) = &mut self.selection_drag {
+            trim(&mut drag.anchor_range, discarded);
+        }
+    }
+
     /// 把外部传入的行列坐标限制在当前屏幕范围内。
     fn clamp_grid_position(&self, position: TerminalGridPosition) -> TerminalGridPosition {
         TerminalGridPosition {
@@ -442,19 +529,19 @@ impl TerminalSessionState {
     ) -> TerminalTextSelection {
         match granularity {
             TextSelectionGranularity::Character => TerminalTextSelection {
-                anchor: position,
-                focus: position,
+                anchor: self.buffer_position(position),
+                focus: self.buffer_position(position),
             },
             TextSelectionGranularity::Word => self.word_selection_for_position(position),
             TextSelectionGranularity::Line => TerminalTextSelection {
-                anchor: TerminalGridPosition {
+                anchor: self.buffer_position(TerminalGridPosition {
                     row: position.row,
                     col: 0,
-                },
-                focus: TerminalGridPosition {
+                }),
+                focus: self.buffer_position(TerminalGridPosition {
                     row: position.row,
                     col: self.cols,
-                },
+                }),
             },
         }
     }
@@ -463,8 +550,8 @@ impl TerminalSessionState {
     fn word_selection_for_position(&self, position: TerminalGridPosition) -> TerminalTextSelection {
         let Some(line) = self.screen_lines().get(usize::from(position.row)).cloned() else {
             return TerminalTextSelection {
-                anchor: position,
-                focus: position,
+                anchor: self.buffer_position(position),
+                focus: self.buffer_position(position),
             };
         };
         let cursor_byte = line
@@ -478,14 +565,14 @@ impl TerminalSessionState {
         let end_byte = byte_index_for_character(&line.text, range.end);
 
         TerminalTextSelection {
-            anchor: TerminalGridPosition {
+            anchor: self.buffer_position(TerminalGridPosition {
                 row: position.row,
                 col: line.column_for_byte_boundary(start_byte),
-            },
-            focus: TerminalGridPosition {
+            }),
+            focus: self.buffer_position(TerminalGridPosition {
                 row: position.row,
                 col: line.column_for_byte_boundary(end_byte),
-            },
+            }),
         }
     }
 }
@@ -508,13 +595,22 @@ pub(crate) struct TerminalSelectionAutoscroll {
     pub pointer: gpui::Point<gpui::Pixels>,
 }
 
+/// 从当前有界缓冲区最早历史行起算的位置，不随视口滚动变化。
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub(crate) struct TerminalBufferPosition {
+    /// 从最早保留的历史行起算，容量淘汰后同步扣减。
+    pub row: usize,
+    /// 列号，允许等于终端列数表示行尾边界。
+    pub col: u16,
+}
+
 /// 终端文本选区，由锚点和当前焦点行列组成。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct TerminalTextSelection {
     /// 选区开始拖拽时的锚点。
-    pub anchor: TerminalGridPosition,
+    pub anchor: TerminalBufferPosition,
     /// 选区当前焦点。
-    pub focus: TerminalGridPosition,
+    pub focus: TerminalBufferPosition,
 }
 
 /// 鼠标拖拽中的终端选区上下文，用于双击拖拽时保持词级扩展。
@@ -528,7 +624,7 @@ struct TerminalSelectionDrag {
 
 impl TerminalTextSelection {
     /// 返回从小到大排列后的选区端点。
-    pub(crate) fn normalized(&self) -> (TerminalGridPosition, TerminalGridPosition) {
+    pub(crate) fn normalized(&self) -> (TerminalBufferPosition, TerminalBufferPosition) {
         if self.anchor <= self.focus {
             (self.anchor, self.focus)
         } else {
@@ -624,7 +720,7 @@ pub(crate) struct TerminalScreenSnapshot {
     pub max_scrollback_offset: usize,
     /// 当前可见终端行文本。
     pub lines: Vec<TerminalScreenLine>,
-    /// 当前终端文本选区。
+    /// 已裁剪为视口内相对行号的选区，仅用于当前帧绘制。
     pub selection: Option<TerminalTextSelection>,
     /// 需要绘制的连续单元格片段。
     pub runs: Vec<TerminalCellRun>,
@@ -783,7 +879,7 @@ fn terminal_screen_line(screen: &vt100::Screen, row: u16, cols: u16) -> Terminal
 pub(crate) enum TerminalStatus {
     /// 正在连接服务器。
     Connecting,
-    /// 已拿到未知主机指纹，等待用户确认。
+    /// 已拿到待确认的主机指纹，等待用户确认。
     AwaitingHostKey,
     /// SSH shell 已经建立，可输入命令。
     Connected,
@@ -802,6 +898,8 @@ pub(crate) struct PendingHostKey {
     pub port: u16,
     /// 待确认的 SHA256 指纹。
     pub fingerprint: String,
+    /// 本次握手使用的原受信指纹；首次连接时为空。
+    pub previous_fingerprint: Option<String>,
 }
 
 /// 启动 SSH worker 时需要的不可变请求数据。
@@ -841,9 +939,9 @@ impl TerminalPtySize {
 /// UI 发送给 SSH worker 的命令。
 #[derive(Clone, Debug)]
 pub(crate) enum TerminalCommand {
-    /// 用户确认当前未知主机指纹可信。
+    /// 用户确认当前待确认主机指纹可信。
     TrustHostKey,
-    /// 用户拒绝当前未知主机指纹。
+    /// 用户拒绝当前待确认主机指纹。
     RejectHostKey,
     /// 写入远程 shell 的原始字节。
     Input(Vec<u8>),
@@ -861,7 +959,7 @@ pub(crate) enum TerminalCommand {
 /// SSH worker 回传给 UI 的事件。
 #[derive(Clone, Debug)]
 pub(crate) enum TerminalEvent {
-    /// 发现未知主机指纹，需要 UI 弹窗确认。
+    /// 发现未知或已变化的主机指纹，需要 UI 弹窗确认。
     HostKeyVerification {
         /// 会话 ID。
         session_id: usize,
@@ -871,6 +969,8 @@ pub(crate) enum TerminalEvent {
         port: u16,
         /// SHA256 指纹。
         fingerprint: String,
+        /// 本次握手使用的原受信指纹；首次连接时为空。
+        previous_fingerprint: Option<String>,
     },
     /// SSH shell 已连接。
     Connected {
@@ -944,6 +1044,8 @@ const TERMINAL_DA2_REPLY: &[u8] = b"\x1b[>0;0;0c";
 pub(crate) struct TerminalCallbacks {
     /// 待回写远端的查询应答字节；由 `process_output` 取出后发送。
     pending_replies: Vec<u8>,
+    /// 当前输出批次淘汰的普通屏幕历史行数。
+    discarded_rows: usize,
     /// 焦点事件上报（1004）。
     focus_events: bool,
     /// 回退键发送退格（DECBKM，67）。
@@ -955,6 +1057,12 @@ pub(crate) struct TerminalCallbacks {
 }
 
 impl Vt100Callbacks for TerminalCallbacks {
+    fn on_scroll(&mut self, _: vt100::capture::RowContents<'_>, alternate_screen: bool) {
+        if !alternate_screen {
+            self.discarded_rows = self.discarded_rows.saturating_add(1);
+        }
+    }
+
     /// 处理 vt100 未内建的控制序列：跟踪模式开关，并应答终端查询。
     fn unhandled_csi(
         &mut self,
@@ -1171,7 +1279,7 @@ fn run_ssh_worker(
     Ok(())
 }
 
-/// 校验主机指纹；未知主机需要等待 UI 发送确认或拒绝命令。
+/// 校验主机指纹；首次连接或指纹变化时，鉴权前必须等待用户明确确认。
 fn verify_host_key(
     request: &TerminalWorkerRequest,
     command_receiver: &mpsc::Receiver<TerminalCommand>,
@@ -1181,17 +1289,16 @@ fn verify_host_key(
     let mut pty_size = TerminalPtySize::from_request(request);
     match request.trusted_fingerprint.as_deref() {
         Some(expected) if expected == fingerprint => Ok(pty_size),
-        Some(_) => bail!("SSH 主机指纹发生变化，已阻止连接"),
-        None => {
-            send_event_blocking(
-                event_sender,
-                TerminalEvent::HostKeyVerification {
+        previous_fingerprint => {
+            event_sender
+                .send_blocking(TerminalEvent::HostKeyVerification {
                     session_id: request.session_id,
                     host: request.ssh.host.clone(),
                     port: request.ssh.port,
                     fingerprint: fingerprint.to_string(),
-                },
-            );
+                    previous_fingerprint: previous_fingerprint.map(str::to_owned),
+                })
+                .context("无法显示 SSH 主机指纹确认，连接已取消")?;
             loop {
                 match command_receiver.recv() {
                     Ok(TerminalCommand::TrustHostKey) => return Ok(pty_size),
@@ -1344,6 +1451,7 @@ mod tests {
             selection_drag: None,
             message: None,
             reported_focus: None,
+            composition: TerminalComposition::default(),
             forwarded_mouse_button: None,
         }
     }
@@ -1592,8 +1700,8 @@ mod tests {
 
         assert!(session.select_visible_screen());
         let selection = session.selection.expect("应产生终端选区");
-        assert_eq!(selection.anchor, TerminalGridPosition { row: 0, col: 0 });
-        assert_eq!(selection.focus, TerminalGridPosition { row: 1, col: 8 });
+        assert_eq!(selection.anchor, TerminalBufferPosition { row: 0, col: 0 });
+        assert_eq!(selection.focus, TerminalBufferPosition { row: 1, col: 8 });
         assert!(
             session
                 .selected_text()
@@ -1648,5 +1756,148 @@ mod tests {
                 ..
             } if fingerprint == "SHA256:test"
         ));
+    }
+    #[test]
+    fn host_key_verification_requires_approval_for_new_and_changed_fingerprints() {
+        for previous in [None, Some("SHA256:old"), Some("SHA256:new")] {
+            for command in [
+                Some(TerminalCommand::TrustHostKey),
+                Some(TerminalCommand::RejectHostKey),
+                Some(TerminalCommand::Disconnect),
+                None,
+            ] {
+                let request = TerminalWorkerRequest {
+                    session_id: 7,
+                    ssh: SshLinkConfig {
+                        host: "ssh.example.test".into(),
+                        ..Default::default()
+                    },
+                    trusted_fingerprint: previous.map(str::to_owned),
+                    rows: 24,
+                    cols: 80,
+                };
+                let (sender, receiver) = mpsc::channel();
+                let (events, received) = async_channel::unbounded();
+                let approved = matches!(command, Some(TerminalCommand::TrustHostKey));
+                if let Some(command) = command {
+                    sender.send(command).unwrap();
+                }
+                drop(sender);
+                let result = verify_host_key(&request, &receiver, &events, "SHA256:new");
+                assert_eq!(result.is_ok(), previous == Some("SHA256:new") || approved);
+                if previous == Some("SHA256:new") {
+                    assert!(received.try_recv().is_err());
+                } else {
+                    assert!(
+                        matches!(received.try_recv().unwrap(), TerminalEvent::HostKeyVerification {
+                        session_id: 7, host, port: 22, fingerprint, previous_fingerprint,
+                    } if host == "ssh.example.test" && fingerprint == "SHA256:new" && previous_fingerprint.as_deref() == previous)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn host_key_verification_fails_when_prompt_cannot_be_delivered() {
+        let request = TerminalWorkerRequest {
+            session_id: 7,
+            ssh: SshLinkConfig::default(),
+            trusted_fingerprint: Some("SHA256:old".into()),
+            rows: 24,
+            cols: 80,
+        };
+        let (sender, receiver) = mpsc::channel();
+        sender.send(TerminalCommand::TrustHostKey).unwrap();
+        let (events, received) = async_channel::unbounded();
+        drop(received);
+        let error = verify_host_key(&request, &receiver, &events, "SHA256:new").unwrap_err();
+        assert!(error.to_string().contains("无法显示 SSH 主机指纹确认"));
+    }
+
+    #[test]
+    fn terminal_selection_spans_scrollback_in_both_directions_and_survives_scrolling() {
+        for reverse in [false, true] {
+            let mut session = terminal_session_for_test(3, 20);
+            session.process_output(b"row0\r\nrow1\r\nrow2\r\nrow3\r\nrow4\r\nrow5\r\nrow6\r\nrow7");
+            if reverse {
+                session.begin_selection(TerminalGridPosition { row: 2, col: 4 });
+                session.set_scrollback_offset(5);
+                session.update_selection(TerminalGridPosition { row: 0, col: 0 });
+            } else {
+                session.set_scrollback_offset(5);
+                session.begin_selection(TerminalGridPosition { row: 0, col: 0 });
+                session.set_scrollback_offset(0);
+                session.update_selection(TerminalGridPosition { row: 2, col: 4 });
+            }
+            let expected = "row0\nrow1\nrow2\nrow3\nrow4\nrow5\nrow6\nrow7";
+            assert_eq!(session.selected_text().as_deref(), Some(expected));
+            session.finish_selection();
+            session.set_scrollback_offset(3);
+            assert_eq!(session.selected_text().as_deref(), Some(expected));
+            let visible = session.screen_snapshot().selection.unwrap();
+            assert_eq!(visible.anchor, TerminalBufferPosition { row: 0, col: 0 });
+            assert_eq!(visible.focus, TerminalBufferPosition { row: 2, col: 20 });
+        }
+    }
+
+    #[test]
+    fn terminal_cross_screen_selection_preserves_wrapping_unicode_and_word_boundaries() {
+        let mut session = terminal_session_for_test(2, 6);
+        session.process_output("中文abcdefghi".as_bytes());
+        session.set_scrollback_offset(1);
+        session.begin_selection(TerminalGridPosition { row: 0, col: 0 });
+        session.reset_scrollback();
+        session.update_selection(TerminalGridPosition { row: 1, col: 1 });
+        assert_eq!(session.selected_text().as_deref(), Some("中文abcdefghi"));
+
+        let mut session = terminal_session_for_test(2, 20);
+        session.process_output(b"first word\r\nsecond word\r\nthird word\r\nfourth word");
+        session.set_scrollback_offset(2);
+        session.begin_selection_with_click_count(TerminalGridPosition { row: 0, col: 1 }, 2);
+        session.reset_scrollback();
+        session.update_selection(TerminalGridPosition { row: 1, col: 1 });
+        assert_eq!(
+            session.selected_text().as_deref(),
+            Some("first word\nsecond word\nthird word\nfourth")
+        );
+    }
+
+    #[test]
+    fn terminal_selection_tracks_output_and_trims_evicted_history() {
+        let mut session = terminal_session_for_test(2, 20);
+        session.parser = vt100::Parser::new_with_callbacks(
+            terminal_grid_size(2),
+            terminal_grid_size(20),
+            2,
+            TerminalCallbacks::default(),
+        );
+        session.process_output(b"row0\r\nrow1\r\nrow2\r\nrow3");
+        session.set_scrollback_offset(2);
+        session.begin_selection(TerminalGridPosition { row: 0, col: 0 });
+        session.reset_scrollback();
+        session.update_selection(TerminalGridPosition { row: 1, col: 4 });
+        session.finish_selection();
+        session.process_output(b"\r\nrow4");
+        assert_eq!(session.selected_text().as_deref(), Some("row1\nrow2\nrow3"));
+        session.process_output(b"\r\nrow5\r\nrow6\r\nrow7");
+        assert!(session.selection.is_none());
+        assert!(session.selected_text().is_none());
+    }
+
+    #[test]
+    fn terminal_selection_stays_on_same_text_as_output_grows_and_clears_on_alternate_screen() {
+        let mut session = terminal_session_for_test(2, 20);
+        session.process_output(b"row0\r\nrow1");
+        session.begin_selection(TerminalGridPosition { row: 0, col: 0 });
+        session.update_selection(TerminalGridPosition { row: 1, col: 4 });
+        session.finish_selection();
+        session.process_output(b"\r\nrow2\r\nrow3");
+        assert_eq!(session.selected_text().as_deref(), Some("row0\nrow1"));
+        assert!(session.screen_snapshot().selection.is_none());
+        session.set_scrollback_offset(2);
+        assert!(session.screen_snapshot().selection.is_some());
+        session.process_output(b"\x1b[?1049h");
+        assert!(session.selection.is_none());
     }
 }

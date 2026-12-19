@@ -19,6 +19,7 @@ use crate::remote::remote_file::{
     RemoteFileBackend, RemoteFileEntry, RemoteFileEntryKind, RemoteFileSessionState,
     RemoteFileSortDirection, RemoteFileSortField, RemoteFileStatus,
 };
+use crate::remote::transfer::FileTransferProgress;
 use crate::theme::AppTheme;
 use crate::ui::components::connection_lost::render_connection_lost_panel;
 use crate::ui::components::icon::{ArgusIcon, render_icon};
@@ -136,6 +137,8 @@ pub(crate) fn render(
         ))
         .child(
             div()
+                .id("remote-file-list-container")
+                .debug_selector(|| "remote-file-list-container".to_string())
                 .flex_1()
                 .min_h(px(0.0))
                 .overflow_hidden()
@@ -145,6 +148,9 @@ pub(crate) fn render(
                     render_file_list(session, entries, cx).into_any_element()
                 }),
         )
+        .when_some(session.transfer_progress.as_ref(), |this, progress| {
+            this.child(render_transfer_progress(progress, &theme))
+        })
         // 状态信息固定在内容面板底部，不再占用文件列表上方空间。
         .child(render_status_line(session, &theme))
         .into_any_element()
@@ -511,6 +517,80 @@ impl gpui::Render for RemoteFileToolbarTooltip {
             .text_xs()
             .child(self.label.clone())
     }
+}
+
+/// 传输信息固定在列表下方，长文件名截断，字节数和速度保持可见。
+fn render_transfer_progress(progress: &FileTransferProgress, theme: &AppTheme) -> impl IntoElement {
+    let fraction = progress.fraction();
+    let bytes = match progress.total_bytes {
+        Some(total) => format!(
+            "{} / {}",
+            format_bytes(progress.transferred_bytes),
+            format_bytes(total)
+        ),
+        None => format!(
+            "已传 {} · 总大小未知",
+            format_bytes(progress.transferred_bytes)
+        ),
+    };
+    let percent = fraction
+        .map(|fraction| format!("{:.1}%", fraction * 100.0))
+        .unwrap_or_else(|| "传输中".into());
+    div()
+        .id("remote-file-transfer-progress")
+        .debug_selector(|| "remote-file-transfer-progress".to_string())
+        .flex_none()
+        .w_full()
+        .px_3()
+        .py_2()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .border_t_1()
+        .border_color(rgb(theme.border))
+        .text_size(px(12.0))
+        .text_color(rgb(theme.foreground))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .child(format!(
+                            "{} {}/{} · {}",
+                            progress.direction.label(),
+                            progress.file_index,
+                            progress.file_count,
+                            progress.file_name
+                        )),
+                )
+                .child(div().flex_none().child(format!(
+                    "{percent} · {bytes} · 平均速度 {}/s",
+                    format_bytes(progress.bytes_per_second as u64)
+                ))),
+        )
+        .when_some(fraction, |this, fraction| {
+            this.child(
+                div()
+                    .h(px(4.0))
+                    .w_full()
+                    .rounded_sm()
+                    .bg(rgb(theme.border))
+                    .child(
+                        div()
+                            .h_full()
+                            .w(gpui::relative(fraction))
+                            .rounded_sm()
+                            .bg(rgb(theme.info)),
+                    ),
+            )
+        })
 }
 
 /// 渲染远程文件管理状态行。

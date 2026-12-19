@@ -1337,16 +1337,7 @@ fn selection_range_for_input(input: &crate::app::TextInputState) -> Option<std::
 /// 返回搜索进度文案。
 fn progress_label(search: &LogSearchDialogStateSnapshot) -> String {
     let message = search.message.clone().unwrap_or_default();
-    let prefix = match search.scope {
-        SearchScope::CurrentFile => format!(
-            "行进度 {}/{}",
-            search.progress.scanned_lines, search.progress.total_lines
-        ),
-        SearchScope::Directory | SearchScope::SelectedFiles => format!(
-            "文件进度 {}/{}",
-            search.progress.scanned_files, search.progress.total_files
-        ),
-    };
+    let prefix = search.progress.label(search.scope);
 
     if message.is_empty() {
         format!("{prefix}，结果 {} 条", search.result_count)

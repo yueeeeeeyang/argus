@@ -1,12 +1,13 @@
 //! 所有远程协议共享的下载提交边界；失败或取消只丢弃临时文件，不破坏已有目标。
 
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
 use tempfile::NamedTempFile;
 
+use super::transfer::{TransferReporter, copy_with_progress};
 use super::worker::WorkerCancellation;
 
 /// 在目标同目录写入的下载事务；仅显式提交才使最终路径可见。
@@ -42,21 +43,9 @@ impl DownloadFile {
         &mut self,
         reader: &mut impl Read,
         cancellation: &WorkerCancellation,
+        progress: &mut TransferReporter,
     ) -> Result<()> {
-        let mut buffer = [0_u8; 64 * 1024];
-        loop {
-            cancellation.ensure_active()?;
-            let count = match reader.read(&mut buffer) {
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                result => result.context("读取下载内容失败")?,
-            };
-            if count == 0 {
-                return Ok(());
-            }
-            self.file()
-                .write_all(&buffer[..count])
-                .context("写入下载临时文件失败")?;
-        }
+        copy_with_progress(reader, self.file(), cancellation, progress).context("复制下载内容失败")
     }
 
     /// 同步磁盘内容后原子替换目标；取消与提交有明确先后关系。
@@ -79,7 +68,7 @@ impl DownloadFile {
 mod tests {
     use super::*;
     use crate::remote::worker::WorkerGuard;
-    use std::io::{self, Cursor};
+    use std::io::{self, Cursor, Write};
 
     struct InterruptedRead(bool);
     impl Read for InterruptedRead {
@@ -99,10 +88,11 @@ mod tests {
         let path = root.path().join("report.log");
         std::fs::write(&path, b"old").unwrap();
         let cancellation = WorkerCancellation::default();
+        let (mut progress, _events) = crate::remote::transfer::test_reporter();
         for content in [b"complete".as_slice(), b"".as_slice()] {
             let mut download = DownloadFile::new(&path).unwrap();
             download
-                .copy_from(&mut Cursor::new(content), &cancellation)
+                .copy_from(&mut Cursor::new(content), &cancellation, &mut progress)
                 .unwrap();
             download.commit(&cancellation).unwrap();
             assert_eq!(std::fs::read(&path).unwrap(), content);
@@ -116,11 +106,12 @@ mod tests {
         let path = root.path().join("report.log");
         std::fs::write(&path, b"original").unwrap();
         let (guard, cancellation) = WorkerGuard::new(1);
+        let (mut progress, _events) = crate::remote::transfer::test_reporter();
         {
             let mut download = DownloadFile::new(&path).unwrap();
             assert!(
                 download
-                    .copy_from(&mut InterruptedRead(false), &cancellation)
+                    .copy_from(&mut InterruptedRead(false), &cancellation, &mut progress)
                     .is_err()
             );
         }
@@ -157,9 +148,10 @@ mod tests {
         let destination = directory.join("report.log");
         std::os::unix::fs::symlink(&outside, &destination).unwrap();
         let cancellation = WorkerCancellation::default();
+        let (mut progress, _events) = crate::remote::transfer::test_reporter();
         let mut download = DownloadFile::new(&destination).unwrap();
         download
-            .copy_from(&mut Cursor::new(b"new"), &cancellation)
+            .copy_from(&mut Cursor::new(b"new"), &cancellation, &mut progress)
             .unwrap();
         download.commit(&cancellation).unwrap();
         assert_eq!(std::fs::read(&outside).unwrap(), b"original outside");

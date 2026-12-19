@@ -18,6 +18,8 @@ use git2::{
 };
 
 use super::download::DownloadFile;
+use super::remote_file::file_transfer_reporter;
+use super::transfer::{TransferDirection, TransferReporter};
 use super::worker::WorkerCancellation;
 use crate::config::paths::argus_git_repositories_dir;
 use crate::remote::connection::{ConnectionNodeId, GitLinkConfig};
@@ -369,23 +371,37 @@ pub(super) fn run_git_worker(
                 remote_path,
                 local_path,
             } => {
+                let mut progress = file_transfer_reporter(
+                    session_id,
+                    TransferDirection::Download,
+                    1,
+                    &event_sender,
+                );
                 let result = download_git_file(
                     &repository,
                     &selected_version,
                     &remote_path,
                     &local_path,
                     &cancellation,
+                    &mut progress,
                 )
                 .map(|_| format!("已下载 {}", remote_file_name(&remote_path)));
                 send_git_operation_result(session_id, result, &event_sender);
             }
             RemoteFileCommand::DownloadFiles { entries, local_dir } => {
+                let mut progress = file_transfer_reporter(
+                    session_id,
+                    TransferDirection::Download,
+                    entries.len(),
+                    &event_sender,
+                );
                 let result = download_git_files(
                     &repository,
                     &selected_version,
                     &entries,
                     &local_dir,
                     &cancellation,
+                    &mut progress,
                 );
                 send_git_operation_result(session_id, result, &event_sender);
             }
@@ -608,6 +624,7 @@ fn fetch_repository(
                         host: host.to_string(),
                         port,
                         fingerprint: fingerprint.clone(),
+                        previous_fingerprint: None,
                     },
                 );
                 loop {
@@ -922,14 +939,18 @@ fn download_git_file(
     remote_path: &str,
     local_path: &Path,
     cancellation: &WorkerCancellation,
+    progress: &mut TransferReporter,
 ) -> Result<()> {
     cancellation.ensure_active()?;
     let blob = read_git_blob(repository, version, remote_path)?;
+    progress.start_file(&remote_file_name(remote_path), Some(blob.size() as u64))?;
     let mut local = DownloadFile::new(local_path)?;
     local
-        .copy_from(&mut blob.content(), cancellation)
+        .copy_from(&mut blob.content(), cancellation, progress)
         .with_context(|| format!("下载 Git 文件失败：{remote_path}"))?;
-    local.commit(cancellation)
+    local.commit(cancellation)?;
+    progress.finish_file()?;
+    Ok(())
 }
 
 /// 下载多个 Git 普通文件；目录、符号链接和子模块均在写入前拒绝。
@@ -939,6 +960,7 @@ fn download_git_files(
     entries: &[RemoteFileEntry],
     local_dir: &Path,
     cancellation: &WorkerCancellation,
+    progress: &mut TransferReporter,
 ) -> Result<String> {
     if entries.is_empty() {
         bail!("未选择要下载的文件");
@@ -956,7 +978,14 @@ fn download_git_files(
         })
         .collect::<Result<Vec<_>>>()?;
     for (entry, local_path) in targets {
-        download_git_file(repository, version, &entry.path, &local_path, cancellation)?;
+        download_git_file(
+            repository,
+            version,
+            &entry.path,
+            &local_path,
+            cancellation,
+            progress,
+        )?;
     }
     Ok(format!("已下载 {} 个文件", entries.len()))
 }
@@ -1198,13 +1227,15 @@ mod tests {
         let path = directory.path().join("report.log");
         std::fs::write(&path, b"original").unwrap();
         let (guard, cancellation) = crate::remote::worker::WorkerGuard::new(1);
+        let (mut progress, _events) = crate::remote::transfer::test_reporter();
         assert!(
             download_git_file(
                 &repository,
                 "refs/remotes/origin/main",
                 "/missing",
                 &path,
-                &cancellation
+                &cancellation,
+                &mut progress,
             )
             .is_err()
         );
@@ -1215,6 +1246,7 @@ mod tests {
             "/README.md",
             &path,
             &cancellation,
+            &mut progress,
         )
         .unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"hello from git\n");
@@ -1225,7 +1257,8 @@ mod tests {
                 "refs/remotes/origin/main",
                 "/binary.dat",
                 &path,
-                &cancellation
+                &cancellation,
+                &mut progress,
             )
             .is_err()
         );

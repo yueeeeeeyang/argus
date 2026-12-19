@@ -7,7 +7,7 @@
 use gpui::{AppContext, Context, Entity, UniformListScrollHandle, Window, point, px};
 
 use crate::app::{ArgusApp, ArgusTab, SettingsSection, TabKind};
-use crate::loader::{SourceId, SourceKind, SourceLocation};
+use crate::loader::{SourceId, SourceKind};
 use crate::ui::assistant_tab::AssistantTab;
 use crate::ui::components::context_menu::{
     ActiveMenu, ActiveMenuKind, MENU_ROW_HEIGHT, MenuAction, SOURCE_TREE_CONTEXT_MENU_WIDTH,
@@ -115,7 +115,7 @@ impl ArgusApp {
             self.placeholder_notice = "日志工作目录已失效，请重新加载日志".to_string();
             return;
         };
-        let SourceLocation::LocalPath(path) = &node.location;
+        let path = node.location.path();
         let Ok(relative) = path.strip_prefix(workspace_root) else {
             self.placeholder_notice = "该来源不在日志工作目录内，无法添加到智能助手".to_string();
             return;

@@ -169,6 +169,10 @@ pub(crate) struct ConnectionHostKeyPromptState {
     pub port: u16,
     /// 待确认的 SHA256 指纹。
     pub fingerprint: String,
+    /// 握手时使用的原受信指纹；用于明确展示变化并防止并发覆盖。
+    pub previous_fingerprint: Option<String>,
+    /// 保存或确认失败时保留在弹窗中的错误。
+    pub error_message: Option<String>,
 }
 
 /// 删除链接节点二次确认弹窗状态。

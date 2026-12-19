@@ -20,7 +20,7 @@ use crate::log_io::log_file_reader::{
 
 /// 搜索结果回传批次大小；较大批次减少 UI 刷新次数，结果总量仍不截断。
 const SEARCH_RESULT_BATCH_SIZE: usize = 1024;
-/// 单次从日志文档读取的行数；降低高频进度通知对日志滚动的干扰。
+/// 顺序搜索的进度报告间隔和已打开日志的批量读取行数，避免逐行刷新界面。
 const SEARCH_LINE_CHUNK_SIZE: usize = 4096;
 
 /// 搜索范围，决定 UI 展示的进度类型和目标收集方式。
@@ -138,10 +138,27 @@ pub(crate) struct SearchProgress {
     pub total_files: usize,
     /// 当前文件已扫描行数。
     pub scanned_lines: usize,
-    /// 当前文件总行数。
+    /// 当前文件总行数；大文件顺序扫描到末尾前以 0 表示总数未知。
     pub total_lines: usize,
     /// 当前正在扫描的文件路径。
     pub current_path: Option<String>,
+}
+
+impl SearchProgress {
+    /// 根据搜索范围显示行或文件进度，大文件扫描期间不将未知行数作为分母。
+    pub(crate) fn label(&self, scope: SearchScope) -> String {
+        match scope {
+            SearchScope::CurrentFile if self.total_lines == 0 && self.scanned_lines > 0 => {
+                format!("已扫描 {} 行", self.scanned_lines)
+            }
+            SearchScope::CurrentFile => {
+                format!("行进度 {}/{}", self.scanned_lines, self.total_lines)
+            }
+            SearchScope::Directory | SearchScope::SelectedFiles => {
+                format!("文件进度 {}/{}", self.scanned_files, self.total_files)
+            }
+        }
+    }
 }
 
 /// 单条搜索结果。
@@ -272,7 +289,7 @@ impl SearchEngine {
             let max_lines = (line_count - start_line).min(SEARCH_LINE_CHUNK_SIZE);
             let lines = handle.lines(start_line, max_lines).map_err(|error| {
                 format!(
-                    "{} 第 {} 行附近读取失败：{error}",
+                    "{} 第 {} 行附近读取失败：{error:#}",
                     target.path,
                     start_line + 1
                 )
@@ -421,7 +438,7 @@ impl SearchEngine {
     /// - `request`：搜索范围、关键字和目标列表。
     /// - `progress_callback`：每扫描一个行块或切换文件时调用。
     /// - `result_batch_callback`：每积累一批匹配结果时调用，任务结束前会 flush 剩余结果。
-    /// - `cancel_token`：外部取消标记，搜索循环会在文件和行块边界检查。
+    /// - `cancel_token`：外部取消标记，搜索循环会在文件和行边界检查。
     ///
     /// 返回值：搜索结束摘要；单文件失败会写入 errors，不中断其他文件。
     pub(crate) fn search(
@@ -457,80 +474,80 @@ impl SearchEngine {
             progress.total_lines = 0;
             progress_callback(progress.clone());
 
-            let handle = match LogFileReader::open_with_cancel_flag(
+            // 全文搜索只前进一次，无需为未打开的大日志预建随机跳行索引。
+            let scan = LogFileReader::scan_with_cancel_flag(
                 OpenLogRequest {
-                    location: target.location.clone(),
+                    location: target.location,
                     label: target.label.clone(),
                     default_encoding: request.default_encoding.clone(),
                 },
                 cancel_token.clone(),
-            ) {
-                Ok(handle) => handle,
-                Err(error) => {
-                    summary.scanned_files += 1;
-                    progress.scanned_files += 1;
-                    summary
-                        .errors
-                        .push(format!("{} 搜索前读取失败：{error}", target.path));
-                    progress_callback(progress.clone());
-                    continue;
-                }
-            };
-
-            // 日志读取器已经完成本地文件或归档条目的物化，此处记录真实字节数，
-            // 让 Agent 在来源元数据缺失时仍不能以 0 字节绕过会话扫描上限。
-            summary.scanned_bytes = summary.scanned_bytes.saturating_add(handle.byte_len());
-
-            progress.total_lines = handle.line_count();
-            progress_callback(progress.clone());
-
-            let mut start_line = 0;
-            while start_line < handle.line_count() {
-                if cancel_token.load(Ordering::Relaxed) {
-                    summary.was_cancelled = true;
-                    break;
-                }
-
-                let max_lines = (handle.line_count() - start_line).min(SEARCH_LINE_CHUNK_SIZE);
-                match handle.lines(start_line, max_lines) {
-                    Ok(lines) => {
-                        for line in lines {
-                            if let Some(matches) = matcher_set.find_line_matches(&line.text) {
-                                result_batch.push(SearchResult {
-                                    source_id: target.source_id,
-                                    label: target.label.clone(),
-                                    path: target.path.clone(),
-                                    line_number: line.line_number,
-                                    line_text: line.text,
-                                    match_ranges: matches.match_ranges,
-                                    matched_keywords: matches.matched_keywords,
-                                });
-                                summary.matched_results += 1;
-
-                                if result_batch.len() >= SEARCH_RESULT_BATCH_SIZE {
-                                    result_batch_callback(std::mem::take(&mut result_batch));
-                                }
-                            }
+                |line, total_lines| {
+                    if progress.scanned_lines == 0
+                        && let Some(total_lines) = total_lines
+                    {
+                        progress.total_lines = total_lines;
+                        progress_callback(progress.clone());
+                    }
+                    if cancel_token.load(Ordering::Relaxed) {
+                        return false;
+                    }
+                    if let Some(matches) = matcher_set.find_line_matches(&line.text) {
+                        result_batch.push(SearchResult {
+                            source_id: target.source_id,
+                            label: target.label.clone(),
+                            path: target.path.clone(),
+                            line_number: line.line_number,
+                            line_text: line.text,
+                            match_ranges: matches.match_ranges,
+                            matched_keywords: matches.matched_keywords,
+                        });
+                        summary.matched_results += 1;
+                        if result_batch.len() >= SEARCH_RESULT_BATCH_SIZE {
+                            result_batch_callback(std::mem::take(&mut result_batch));
                         }
                     }
-                    Err(error) => {
-                        summary.errors.push(format!(
-                            "{} 第 {} 行附近读取失败：{error}",
-                            target.path,
-                            start_line + 1
-                        ));
-                        break;
+                    progress.scanned_lines += 1;
+                    if progress
+                        .scanned_lines
+                        .is_multiple_of(SEARCH_LINE_CHUNK_SIZE)
+                    {
+                        progress_callback(progress.clone());
+                    }
+                    !cancel_token.load(Ordering::Relaxed)
+                },
+            );
+
+            summary.scanned_lines += progress.scanned_lines;
+            // 回调主动停止时读取器仍能报告已打开文件的真实大小。
+            if let Ok((byte_len, _)) = scan {
+                summary.scanned_bytes = summary.scanned_bytes.saturating_add(byte_len);
+            }
+            if cancel_token.load(Ordering::Relaxed) {
+                summary.was_cancelled = true;
+                break;
+            }
+            match scan {
+                Ok((_, line_count)) => {
+                    if progress.total_lines == 0
+                        || !line_count.is_multiple_of(SEARCH_LINE_CHUNK_SIZE)
+                    {
+                        progress.total_lines = line_count;
+                        progress_callback(progress.clone());
                     }
                 }
-
-                start_line += max_lines;
-                progress.scanned_lines = start_line.min(handle.line_count());
-                summary.scanned_lines += max_lines;
-                progress_callback(progress.clone());
-            }
-
-            if summary.was_cancelled {
-                break;
+                Err(error) if progress.scanned_lines == 0 => {
+                    summary
+                        .errors
+                        .push(format!("{} 搜索前读取失败：{error:#}", target.path));
+                }
+                Err(error) => {
+                    summary.errors.push(format!(
+                        "{} 第 {} 行附近读取失败：{error:#}",
+                        target.path,
+                        progress.scanned_lines + 1
+                    ));
+                }
             }
 
             summary.scanned_files += 1;
@@ -897,7 +914,7 @@ fn find_forward_paged_segment(
         })
         .map_err(|error| {
             format!(
-                "{} 第 {} 行附近读取失败：{error}",
+                "{} 第 {} 行附近读取失败：{error:#}",
                 target.path,
                 start_line + 1
             )
@@ -951,7 +968,7 @@ fn find_backward_paged_segment(
         })
         .map_err(|error| {
             format!(
-                "{} 第 {} 行附近读取失败：{error}",
+                "{} 第 {} 行附近读取失败：{error:#}",
                 target.path,
                 start_line + 1
             )
@@ -1048,7 +1065,7 @@ fn read_paged_displayed_line(
         })
         .map_err(|error| {
             format!(
-                "{} 第 {} 行附近读取失败：{error}",
+                "{} 第 {} 行附近读取失败：{error:#}",
                 target.path,
                 line_number + 1
             )
@@ -1075,7 +1092,7 @@ fn find_forward_inclusive_segment(
         let max_lines = (end_line - current_line).min(SEARCH_LINE_CHUNK_SIZE);
         let lines = handle.lines(current_line, max_lines).map_err(|error| {
             format!(
-                "{} 第 {} 行附近读取失败：{error}",
+                "{} 第 {} 行附近读取失败：{error:#}",
                 target.path,
                 current_line + 1
             )
@@ -1136,7 +1153,7 @@ fn find_backward_inclusive_segment(
             .lines(chunk_start, current_end - chunk_start)
             .map_err(|error| {
                 format!(
-                    "{} 第 {} 行附近读取失败：{error}",
+                    "{} 第 {} 行附近读取失败：{error:#}",
                     target.path,
                     chunk_start + 1
                 )
@@ -1188,7 +1205,7 @@ fn find_forward_single_line_prefix(
     }
     let mut lines = handle.lines(line_number, 1).map_err(|error| {
         format!(
-            "{} 第 {} 行附近读取失败：{error}",
+            "{} 第 {} 行附近读取失败：{error:#}",
             target.path,
             line_number + 1
         )
@@ -1232,7 +1249,7 @@ fn find_backward_single_line_suffix(
     }
     let mut lines = handle.lines(line_number, 1).map_err(|error| {
         format!(
-            "{} 第 {} 行附近读取失败：{error}",
+            "{} 第 {} 行附近读取失败：{error:#}",
             target.path,
             line_number + 1
         )
@@ -1630,6 +1647,9 @@ fn count_non_overlapping_matches(haystack: &str, needle: &str) -> usize {
     }
     count
 }
+
+#[cfg(test)]
+mod stream_tests;
 
 #[cfg(test)]
 mod tests {

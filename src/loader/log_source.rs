@@ -43,22 +43,52 @@ impl SourceKind {
     }
 }
 
-/// 来源位置。
-///
-/// 说明：工作目录物化后全部来源都是普通文件路径；保留枚举形式是为了让既有
-/// `SourceLocation::LocalPath(...)` 解构和 `display_path` 展示调用点零改动。
+/// 在准备大文件期间最多交付一次前缀。接收端拒绝时终止尚未完成的读取。
+pub(crate) type PrefixCallback<'a> = dyn FnMut(&[u8]) -> anyhow::Result<()> + 'a;
+
+/// 来源路径是工作目录中的稳定位置，ZIP 成员第一次读取成功后才发布真实文件。
 #[derive(Clone, Debug)]
 pub(crate) enum SourceLocation {
-    /// 本地文件或目录路径（工作目录内物化文件，或密码占位指向的原始压缩包）。
     LocalPath(PathBuf),
+    Zip {
+        path: PathBuf,
+        workspace: std::sync::Arc<super::zip_workspace::ZipWorkspace>,
+    },
 }
 
 impl SourceLocation {
-    /// 返回面向状态栏展示的位置文本。
-    pub(crate) fn display_path(&self) -> String {
+    /// 仅用于展示、匹配和路径计算，不触发解压。
+    pub(crate) fn path(&self) -> &std::path::Path {
         match self {
-            Self::LocalPath(path) => path.display().to_string(),
+            Self::LocalPath(path) | Self::Zip { path, .. } => path,
         }
+    }
+
+    /// 在读取线程准备指定的文件或目录范围。取消或解压失败时不交付半成品。
+    pub(crate) fn prepare(&self, cancelled: &dyn Fn() -> bool) -> anyhow::Result<&std::path::Path> {
+        self.prepare_with_preview(cancelled, None)
+    }
+
+    /// 文件准备与打开分开，已存在的工作副本直接返回，首次解压时可提前交付预览。
+    pub(crate) fn prepare_with_preview(
+        &self,
+        cancelled: &dyn Fn() -> bool,
+        preview: Option<&mut PrefixCallback<'_>>,
+    ) -> anyhow::Result<&std::path::Path> {
+        if cancelled() {
+            anyhow::bail!("日志读取已取消");
+        }
+        if let Self::Zip { path, workspace } = self {
+            match preview {
+                Some(callback) => workspace.prepare_file(path, cancelled, callback)?,
+                None => workspace.prepare(path, cancelled)?,
+            }
+        }
+        Ok(self.path())
+    }
+
+    pub(crate) fn display_path(&self) -> String {
+        self.path().display().to_string()
     }
 }
 

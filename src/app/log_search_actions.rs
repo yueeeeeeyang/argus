@@ -715,9 +715,7 @@ impl ArgusApp {
         }
 
         CurrentLogMatchPosition {
-            line_number: ((state.paged_scroll.top_px / LOG_VIEWER_ROW_HEIGHT as f64).floor()
-                as usize)
-                .min(handle.line_count().saturating_sub(1)),
+            line_number: self.current_visible_first_log_line(active_tab_id),
             match_index: None,
         }
     }

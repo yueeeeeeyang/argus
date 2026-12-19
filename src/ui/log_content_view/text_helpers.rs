@@ -1,4 +1,5 @@
 use super::*;
+use crate::log_io::line_window::{LineWindow, TAB_COLUMNS};
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_log_line(
@@ -6,7 +7,7 @@ pub(crate) fn render_log_line(
     theme: &AppTheme,
     tab_id: usize,
     line_number: usize,
-    line_text: &str,
+    line: &LineWindow,
     language: HighlightLanguage,
     highlight_cache: &HighlightCache,
     document_lines: Option<std::sync::Arc<Vec<String>>>,
@@ -19,8 +20,9 @@ pub(crate) fn render_log_line(
     allow_sync_highlight: bool,
     cx: &mut Context<ArgusApp>,
 ) -> impl IntoElement {
-    let selection_range =
-        app.log_text_selection_byte_range_for_line(tab_id, line_number, line_text);
+    let selection_range = app.log_text_selection_byte_range_for_line(tab_id, line_number, line);
+    let line_text = &line.text;
+    let visible_char_range = visible_char_range.map(|columns| line.local_columns(&columns));
     let active_match = app
         .log_tab_view_state(tab_id)
         .and_then(|state| state.active_search_match.as_ref())
@@ -41,32 +43,22 @@ pub(crate) fn render_log_line(
         let full_text = full_display_text
             .as_deref()
             .expect("有叠加范围时必须构造完整展示文本");
+        // 先把原文字节范围裁到预取片段，再展开制表符；屏幕外命中不得改变当前命中的身份。
+        let local_match = |range: &Range<usize>| {
+            let bytes = line.local_bytes(range)?;
+            let display = search_range_for_display(line_text, full_text, &bytes)?;
+            clip_display_range_to_visible(full_text, &visible_text, display)
+        };
         let search_ranges = active_match.map(|active_match| {
-            search_ranges_for_display(line_text, full_text, &active_match.match_ranges)
+            active_match
+                .match_ranges
+                .iter()
+                .filter_map(local_match)
+                .collect()
         });
-        let active_search_range = active_match.and_then(|active_match| {
-            active_match.active_range.as_ref().and_then(|range| {
-                search_ranges_for_display(line_text, full_text, &active_match.match_ranges)
-                    .into_iter()
-                    .zip(active_match.match_ranges.iter())
-                    .find_map(|(display_range, original_range)| {
-                        if original_range == range {
-                            Some(display_range)
-                        } else {
-                            None
-                        }
-                    })
-            })
-        });
+        let active_search_range = active_match
+            .and_then(|active_match| active_match.active_range.as_ref().and_then(local_match));
         let selection_range = selection_range
-            .and_then(|range| clip_display_range_to_visible(full_text, &visible_text, range));
-        let search_ranges = search_ranges.map(|ranges| {
-            ranges
-                .into_iter()
-                .filter_map(|range| clip_display_range_to_visible(full_text, &visible_text, range))
-                .collect::<Vec<_>>()
-        });
-        let active_search_range = active_search_range
             .and_then(|range| clip_display_range_to_visible(full_text, &visible_text, range));
 
         (selection_range, search_ranges, active_search_range)
@@ -142,6 +134,7 @@ pub(crate) fn render_log_line(
         .hover(move |row| row.bg(rgb(row_background.unwrap_or(theme.current_line))))
         .child(
             div()
+                .debug_selector(move || format!("log-row-text-{tab_id}-{line_number}"))
                 .relative()
                 .left(horizontal_offset)
                 .h_full()
@@ -197,17 +190,14 @@ pub(crate) fn render_log_line(
             MouseButton::Left,
             cx.listener(move |app, event: &MouseDownEvent, window, cx| {
                 cx.stop_propagation();
-                if let Some(line_text) = app.log_line_text_for_tab(tab_id, line_number) {
-                    app.begin_log_text_selection_with_click_count(
-                        tab_id,
-                        line_number,
-                        &line_text,
-                        event.position.x,
-                        event.click_count,
-                        window,
-                    );
-                    cx.notify();
-                }
+                app.begin_log_text_selection_with_click_count(
+                    tab_id,
+                    line_number,
+                    event.position.x,
+                    event.click_count,
+                    window,
+                );
+                cx.notify();
             }),
         )
         .on_mouse_move(cx.listener(move |app, event: &MouseMoveEvent, window, cx| {
@@ -216,16 +206,8 @@ pub(crate) fn render_log_line(
                     return;
                 }
                 cx.stop_propagation();
-                if let Some(line_text) = app.log_line_text_for_tab(tab_id, line_number) {
-                    app.update_log_text_selection(
-                        tab_id,
-                        line_number,
-                        &line_text,
-                        event.position.x,
-                        window,
-                    );
-                    cx.notify();
-                }
+                app.update_log_text_selection(tab_id, line_number, event.position.x, window);
+                cx.notify();
             }
         }))
 }
@@ -325,7 +307,7 @@ pub(crate) fn visible_log_text_from_raw(
         }
 
         if character == '\t' {
-            let tab_end = display_column + 4;
+            let tab_end = display_column + TAB_COLUMNS;
             let start = range.start.max(display_column);
             let end = range.end.min(tab_end);
             if start < end {
@@ -347,6 +329,12 @@ pub(crate) fn visible_log_text_from_raw(
         text,
         char_range: clipped_start..clipped_end,
     }
+}
+
+/// 命中测试沿用绘制的精确裁剪范围，并恢复横滚前的整行显示列。
+pub(crate) fn paged_display_slice(line: &LineWindow, columns: &Range<usize>) -> (String, usize) {
+    let visible = visible_log_text_from_raw(&line.text, Some(&line.local_columns(columns)));
+    (visible.text, line.start_column + visible.char_range.start)
 }
 
 /// 将完整展示文本上的 byte range 裁剪并平移到当前可见切片上。
@@ -621,16 +609,23 @@ pub(crate) fn search_ranges_for_display(
 ) -> Vec<Range<usize>> {
     ranges
         .iter()
-        .filter_map(|range| {
-            let raw_start_column = char_column_for_byte_index(raw_text, range.start);
-            let raw_end_column = char_column_for_byte_index(raw_text, range.end);
-            let display_start_column = display_column_for_raw_column(raw_text, raw_start_column);
-            let display_end_column = display_column_for_raw_column(raw_text, raw_end_column);
-            let start = byte_index_for_character(display_text, display_start_column);
-            let end = byte_index_for_character(display_text, display_end_column);
-            (start < end).then_some(start..end)
-        })
+        .filter_map(|range| search_range_for_display(raw_text, display_text, range))
         .collect()
+}
+
+/// 将单个原文命中转换为制表符展开后的字节范围，空命中不绘制。
+fn search_range_for_display(
+    raw_text: &str,
+    display_text: &str,
+    range: &Range<usize>,
+) -> Option<Range<usize>> {
+    let raw_start_column = char_column_for_byte_index(raw_text, range.start);
+    let raw_end_column = char_column_for_byte_index(raw_text, range.end);
+    let display_start_column = display_column_for_raw_column(raw_text, raw_start_column);
+    let display_end_column = display_column_for_raw_column(raw_text, raw_end_column);
+    let start = byte_index_for_character(display_text, display_start_column);
+    let end = byte_index_for_character(display_text, display_end_column);
+    (start < end).then_some(start..end)
 }
 
 /// 根据原始行字符列计算制表符展开后的展示列。
@@ -638,6 +633,40 @@ pub(crate) fn display_column_for_raw_column(raw_text: &str, raw_column: usize) -
     raw_text
         .chars()
         .take(raw_column)
-        .map(|ch| if ch == '\t' { 4 } else { 1 })
+        .map(|ch| if ch == '\t' { TAB_COLUMNS } else { 1 })
         .sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 横滚切入制表符时，鼠标、命中高亮和选区应共用同一显示列原点。
+    #[test]
+    fn clipped_window_preserves_search_and_hit_coordinates() {
+        let line = LineWindow {
+            text: "\t中甲".to_string(),
+            start_column: 80,
+            start_byte: 96,
+        };
+        let columns = 82..85;
+        assert_eq!(
+            paged_display_slice(&line, &columns),
+            ("  中".to_owned(), 82)
+        );
+        let local = line.local_columns(&columns);
+        let visible = visible_log_text_from_raw(&line.text, Some(&local));
+        let display = log_viewer_display_text(&line.text);
+        assert_eq!(line.local_bytes(&(0..96)), None);
+        assert_eq!(line.local_bytes(&(103..125)), None);
+        let left = line.local_bytes(&(75..97)).unwrap();
+        let right = line.local_bytes(&(97..125)).unwrap();
+        let convert = |bytes: Range<usize>| {
+            let range = search_range_for_display(&line.text, &display, &bytes)?;
+            clip_display_range_to_visible(&display, &visible, range)
+        };
+        assert_eq!(convert(left), Some(0..2));
+        assert_eq!(convert(right), Some(2..5));
+        assert_eq!(paged_display_slice(&line, &(90..100)), (String::new(), 86));
+    }
 }

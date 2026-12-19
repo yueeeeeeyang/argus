@@ -18,6 +18,8 @@ use svn::{
 };
 
 use super::download::DownloadFile;
+use super::remote_file::file_transfer_reporter;
+use super::transfer::{TransferDirection, TransferReporter, TransferWriter};
 use super::worker::WorkerCancellation;
 use crate::config::paths::argus_svn_known_hosts_file;
 use crate::remote::connection::SvnLinkConfig;
@@ -256,6 +258,7 @@ impl SvnReadSession {
         local_path: &Path,
         max_bytes: u64,
         cancellation: &WorkerCancellation,
+        progress: &mut TransferReporter,
     ) -> Result<()> {
         match self {
             Self::RaSvn(session) => {
@@ -267,10 +270,14 @@ impl SvnReadSession {
                         .try_clone()
                         .context("无法创建 SVN 下载写入句柄")?,
                 );
+                let mut writer = TransferWriter {
+                    writer: &mut local,
+                    progress,
+                };
                 let transfer = tokio::select! {
                     biased;
                     _ = cancellation.cancelled() => Err(anyhow!("远程会话已取消")),
-                    result = session.get_file(&relative, revision, false, &mut local, max_bytes) => {
+                    result = session.get_file(&relative, revision, false, &mut writer, max_bytes) => {
                         result.with_context(|| format!("下载 SVN 文件失败：{path}")).map(|_| ())
                     }
                 };
@@ -280,7 +287,9 @@ impl SvnReadSession {
                 transfer?;
                 download.commit(cancellation)
             }
-            Self::Http(session) => session.download_file(path, revision, local_path, cancellation),
+            Self::Http(session) => {
+                session.download_file(path, revision, local_path, cancellation, progress)
+            }
         }
     }
 }
@@ -499,24 +508,38 @@ async fn run_svn_worker_async(
                 remote_path,
                 local_path,
             } => {
+                let mut progress = file_transfer_reporter(
+                    session_id,
+                    TransferDirection::Download,
+                    1,
+                    &event_sender,
+                );
                 let result = download_svn_file(
                     &mut session,
                     selection.resolved(),
                     &remote_path,
                     &local_path,
                     &cancellation,
+                    &mut progress,
                 )
                 .await
                 .map(|_| format!("已下载 {}", remote_file_name(&remote_path)));
                 send_svn_operation_result(session_id, result, &event_sender);
             }
             RemoteFileCommand::DownloadFiles { entries, local_dir } => {
+                let mut progress = file_transfer_reporter(
+                    session_id,
+                    TransferDirection::Download,
+                    entries.len(),
+                    &event_sender,
+                );
                 let result = download_svn_files(
                     &mut session,
                     selection.resolved(),
                     &entries,
                     &local_dir,
                     &cancellation,
+                    &mut progress,
                 )
                 .await;
                 send_svn_operation_result(session_id, result, &event_sender);
@@ -811,6 +834,7 @@ fn verify_svn_ssh_host_key(
                     host: host.to_string(),
                     port,
                     fingerprint: fingerprint.clone(),
+                    previous_fingerprint: None,
                 },
             );
             loop {
@@ -961,6 +985,7 @@ async fn download_svn_file(
     remote_path: &str,
     local_path: &Path,
     cancellation: &WorkerCancellation,
+    progress: &mut TransferReporter,
 ) -> Result<()> {
     let normalized = normalize_repository_path(remote_path)?;
     let stat = session
@@ -972,10 +997,19 @@ async fn download_svn_file(
         bail!("仅支持下载 SVN 普通文件：{remote_path}");
     }
     let max_bytes = stat.size.unwrap_or(u64::MAX);
+    progress.start_file(&remote_file_name(remote_path), stat.size)?;
     session
-        .download_file(&normalized, revision, local_path, max_bytes, cancellation)
+        .download_file(
+            &normalized,
+            revision,
+            local_path,
+            max_bytes,
+            cancellation,
+            progress,
+        )
         .await
         .with_context(|| format!("下载 SVN 文件失败：{remote_path}"))?;
+    progress.finish_file()?;
     Ok(())
 }
 
@@ -986,6 +1020,7 @@ async fn download_svn_files(
     entries: &[RemoteFileEntry],
     local_dir: &Path,
     cancellation: &WorkerCancellation,
+    progress: &mut TransferReporter,
 ) -> Result<String> {
     if entries.is_empty() {
         bail!("未选择要下载的文件");
@@ -1003,7 +1038,15 @@ async fn download_svn_files(
         })
         .collect::<Result<Vec<_>>>()?;
     for (entry, local_path) in targets {
-        download_svn_file(session, revision, &entry.path, &local_path, cancellation).await?;
+        download_svn_file(
+            session,
+            revision,
+            &entry.path,
+            &local_path,
+            cancellation,
+            progress,
+        )
+        .await?;
     }
     Ok(format!("已下载 {} 个文件", entries.len()))
 }

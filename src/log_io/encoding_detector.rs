@@ -1,14 +1,16 @@
 //! 文件职责：提供日志字节样本的编码检测与解码能力。
 //! 创建日期：2026-06-09
-//! 修改日期：2026-06-11
+//! 修改日期：2026-12-17
 //! 作者：Argus 开发团队
 //! 主要功能：按 BOM、严格 UTF-8、chardetng 候选与中文本地编码兜底识别编码，并按用户配置编码解码日志正文。
 
 use chardetng::{EncodingDetector, Iso2022JpDetection, Utf8Detection};
-use encoding_rs::{BIG5, Encoding, GB18030, GBK, UTF_8, UTF_16BE, UTF_16LE};
+use encoding_rs::{BIG5, DecoderResult, Encoding, GB18030, GBK, UTF_8, UTF_16BE, UTF_16LE};
 
 /// 自动编码检测最多读取的样本大小；与分页日志采样策略保持一致，避免小日志整文件多轮扫描。
 const LOG_ENCODING_SAMPLE_BYTES: usize = 4 * 1024 * 1024;
+/// 复核超长行只关心编码是否合法，无需保留解码后的全文。
+const VALIDATION_BUFFER_BYTES: usize = 16 * 1024;
 
 /// 解码后的日志文本和实际采用的编码标签。
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -17,6 +19,17 @@ pub(crate) struct DecodedText {
     pub text: String,
     /// 实际采用的编码名称，用于状态栏展示。
     pub encoding_label: String,
+}
+
+/// 分页阅读和顺序扫描只需要编码标签。沿用正文解码的检测顺序，避免先分配并丢弃整个样本文本。
+pub(super) fn sample_encoding(bytes: &[u8], preferred: &str) -> String {
+    let sample = &bytes[..bytes.len().min(LOG_ENCODING_SAMPLE_BYTES)];
+    Encoding::for_bom(sample)
+        .map(|(encoding, _)| encoding)
+        .or_else(|| detect_log_encoding(sample))
+        .or_else(|| Encoding::for_label(preferred.trim().as_bytes()))
+        .map_or("UTF-8-lossy", Encoding::name)
+        .to_string()
 }
 
 /// 将日志原始字节解码成文本。
@@ -174,7 +187,7 @@ fn count_replacement_characters(text: &str) -> usize {
 /// - 使用 chardetng 做统计检测，但只接受 UTF-8、GBK、GB18030、Big5。
 /// - GBK 与 GB18030 重叠时，发现 GB18030 四字节序列会提升为 GB18030。
 /// - 统计结果不可用时，再尝试中文日志常见编码兜底。
-fn detect_log_encoding(bytes: &[u8]) -> Option<&'static Encoding> {
+pub(super) fn detect_log_encoding(bytes: &[u8]) -> Option<&'static Encoding> {
     if decode_without_replacement(bytes, UTF_8) {
         return Some(UTF_8);
     }
@@ -208,10 +221,23 @@ fn detect_log_encoding(bytes: &[u8]) -> Option<&'static Encoding> {
         .find(|candidate| decode_without_replacement(bytes, candidate))
 }
 
-/// 判断指定编码能否无替换字符地解码样本。
+/// 严格校验候选编码，复用固定缓冲并保留跨批次解码状态，遇到非法序列立即排除。
 fn decode_without_replacement(bytes: &[u8], encoding: &'static Encoding) -> bool {
-    let (_, had_errors) = encoding.decode_without_bom_handling(bytes);
-    !had_errors
+    if encoding == UTF_8 {
+        return std::str::from_utf8(bytes).is_ok();
+    }
+    let mut decoder = encoding.new_decoder_without_bom_handling();
+    let mut buffer = [0; VALIDATION_BUFFER_BYTES];
+    let mut remaining = bytes;
+    loop {
+        let (status, read, _) =
+            decoder.decode_to_utf8_without_replacement(remaining, &mut buffer, true);
+        match status {
+            DecoderResult::InputEmpty => return true,
+            DecoderResult::Malformed(..) => return false,
+            DecoderResult::OutputFull => remaining = &remaining[read..],
+        }
+    }
 }
 
 /// 将 chardetng 的猜测结果收敛到 Argus 明确支持的日志编码集合。
@@ -244,8 +270,44 @@ fn contains_gb18030_four_byte_sequence(bytes: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_log_bytes, decode_log_bytes_with_known_encoding};
+    use super::{
+        VALIDATION_BUFFER_BYTES, decode_log_bytes, decode_log_bytes_with_known_encoding,
+        decode_without_replacement,
+    };
     use encoding_rs::Encoding;
+
+    /// 候选验证必须越过首块，既要保留跨块四字节字符，又不能漏掉末尾的残缺编码。
+    #[test]
+    fn bounded_validation_checks_the_final_gb18030_character() {
+        let text = format!("{}𠀀", "x".repeat(VALIDATION_BUFFER_BYTES - 1));
+        let (bytes, _, errors) = encoding_rs::GB18030.encode(&text);
+        assert!(!errors);
+        assert!(decode_without_replacement(&bytes, encoding_rs::GB18030));
+        assert!(!decode_without_replacement(
+            &bytes[..bytes.len() - 1],
+            encoding_rs::GB18030
+        ));
+    }
+
+    /// 分页采样省去正文分配后，仍应与完整解码选择相同的编码。
+    #[test]
+    fn sample_and_full_decode_agree_on_encoding_labels() {
+        for bytes in [
+            b"ASCII".as_slice(),
+            &[0xff, 0xfe, 0x61, 0],
+            &[0xfe, 0xff, 0, 0x61],
+            &[0xef, 0xbb, 0xbf, 0x61],
+            &[0xff],
+            &[0xc4, 0xe3, 0xba, 0xc3],
+        ] {
+            for preferred in ["UTF-8", "GB18030", "unknown"] {
+                assert_eq!(
+                    super::sample_encoding(bytes, preferred),
+                    super::decode_log_bytes(bytes, preferred).encoding_label
+                );
+            }
+        }
+    }
 
     /// 验证 UTF-8 BOM 会被识别并从正文中移除。
     #[test]

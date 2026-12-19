@@ -47,6 +47,10 @@ use crate::ui::file_preview_window::{FILE_PREVIEW_AUTO_RETRY_LIMIT, FilePreviewW
 mod remote_file_diff_tests;
 
 #[cfg(test)]
+#[path = "file_transfer_tests.rs"]
+mod file_transfer_tests;
+
+#[cfg(test)]
 #[path = "svn_certificate_tests.rs"]
 mod svn_certificate_tests;
 
@@ -240,41 +244,6 @@ impl ArgusApp {
         }
     }
 
-    /// 用户确认当前远程文件会话的 SSH 主机指纹可信，并继续后台 worker。
-    pub(crate) fn confirm_remote_file_host_key(&mut self, session_id: usize) {
-        let Some((pending, sender, backend_label)) = self
-            .remote_file_sessions
-            .get(&session_id)
-            .and_then(|session| {
-                session.pending_host_key.clone().map(|pending| {
-                    (
-                        pending,
-                        session.command_sender.clone(),
-                        session.backend.label(),
-                    )
-                })
-            })
-        else {
-            self.placeholder_notice = "文件管理会话不存在".to_string();
-            return;
-        };
-
-        self.config
-            .connections
-            .trust_host_key(&pending.host, pending.port, &pending.fingerprint);
-        self.persist_config_or_report();
-        if let Some(sender) = sender {
-            let _ = sender.send(RemoteFileCommand::TrustHostKey);
-        }
-        if let Some(session) = self.remote_file_sessions.get_mut(&session_id) {
-            session.pending_host_key = None;
-            session.status = RemoteFileStatus::Connecting;
-            session.message = Some(format!("已信任主机指纹，继续建立 {backend_label} 连接..."));
-        }
-        self.connection_dialog = None;
-        self.placeholder_notice = "已信任 SSH 主机指纹".to_string();
-    }
-
     /// 用户拒绝当前远程文件会话的 SSH 主机指纹。
     pub(crate) fn reject_remote_file_host_key(&mut self, session_id: usize) {
         let Some(session) = self.remote_file_sessions.get_mut(&session_id) else {
@@ -290,27 +259,15 @@ impl ArgusApp {
         self.placeholder_notice = "已拒绝 SSH 主机指纹".to_string();
     }
 
-    /// 通过主机指纹弹窗 owner 分发确认动作。
-    pub(crate) fn confirm_connection_host_key_prompt(
-        &mut self,
-        prompt: ConnectionHostKeyPromptState,
-    ) {
-        match prompt.owner {
-            HostKeyPromptOwner::Terminal { session_id } => {
-                self.confirm_terminal_host_key(session_id)
-            }
-            HostKeyPromptOwner::RemoteFile { session_id } => {
-                self.confirm_remote_file_host_key(session_id)
-            }
-        }
-        self.open_next_svn_certificate_prompt();
-    }
-
     /// 通过主机指纹弹窗 owner 分发拒绝动作。
     pub(crate) fn reject_connection_host_key_prompt(
         &mut self,
         prompt: ConnectionHostKeyPromptState,
     ) {
+        if !matches!(&self.connection_dialog, Some(ConnectionDialogState::ConfirmHostKey(current)) if current == &prompt)
+        {
+            return;
+        }
         match prompt.owner {
             HostKeyPromptOwner::Terminal { session_id } => {
                 self.reject_terminal_host_key(session_id)
@@ -319,6 +276,7 @@ impl ArgusApp {
                 self.reject_remote_file_host_key(session_id)
             }
         }
+        self.connection_dialog = None;
         self.open_next_svn_certificate_prompt();
     }
 
@@ -1868,7 +1826,14 @@ impl ArgusApp {
                 host,
                 port,
                 fingerprint,
-            } => self.apply_remote_file_host_key_event(session_id, host, port, fingerprint),
+                previous_fingerprint,
+            } => self.apply_remote_file_host_key_event(
+                session_id,
+                host,
+                port,
+                fingerprint,
+                previous_fingerprint,
+            ),
             RemoteFileEvent::Connected {
                 session_id,
                 current_dir,
@@ -1903,6 +1868,14 @@ impl ArgusApp {
                 }
                 if let Some(message) = message {
                     self.placeholder_notice = message;
+                }
+            }
+            RemoteFileEvent::FileTransferProgress {
+                session_id,
+                progress,
+            } => {
+                if let Some(session) = self.remote_file_sessions.get_mut(&session_id) {
+                    session.transfer_progress = Some(progress);
                 }
             }
             RemoteFileEvent::TransferProgress {
@@ -1984,6 +1957,7 @@ impl ArgusApp {
                 message,
             } => {
                 if let Some(session) = self.remote_file_sessions.get_mut(&session_id) {
+                    session.transfer_progress = None;
                     session.status = RemoteFileStatus::Connected;
                     session.message = Some(message.clone());
                 }
@@ -1995,6 +1969,7 @@ impl ArgusApp {
             } => {
                 self.clear_remote_svn_certificate_request(session_id);
                 if let Some(session) = self.remote_file_sessions.get_mut(&session_id) {
+                    session.transfer_progress = None;
                     session.status = RemoteFileStatus::Connected;
                     session.message = Some(message.clone());
                 }
@@ -2007,6 +1982,7 @@ impl ArgusApp {
             } => {
                 self.clear_remote_svn_certificate_request(session_id);
                 if let Some(session) = self.remote_file_sessions.get_mut(&session_id) {
+                    session.transfer_progress = None;
                     session.status = RemoteFileStatus::Disconnected;
                     session.command_sender = None;
                     session.worker_guard = None;
@@ -2026,6 +2002,7 @@ impl ArgusApp {
             } => {
                 self.clear_remote_svn_certificate_request(session_id);
                 if let Some(session) = self.remote_file_sessions.get_mut(&session_id) {
+                    session.transfer_progress = None;
                     session.status = RemoteFileStatus::Failed;
                     session.command_sender = None;
                     session.worker_guard = None;
@@ -2117,6 +2094,7 @@ impl ArgusApp {
 
     /// 每个会话保留自己的待确认请求，依会话顺序逐一展示，避免并发连接覆盖证书信息。
     pub(crate) fn open_next_svn_certificate_prompt(&mut self) {
+        self.open_next_host_key_prompt();
         if self.connection_dialog.is_some() {
             return;
         }
@@ -2278,13 +2256,14 @@ impl ArgusApp {
         }
     }
 
-    /// 应用远程文件后端的未知 SSH 主机指纹事件，并打开确认弹窗。
+    /// 应用远程文件后端待确认的 SSH 主机指纹事件，并打开确认弹窗。
     fn apply_remote_file_host_key_event(
         &mut self,
         session_id: usize,
         host: String,
         port: u16,
         fingerprint: String,
+        previous_fingerprint: Option<String>,
     ) {
         let Some(link_id) = self
             .remote_file_sessions
@@ -2297,6 +2276,7 @@ impl ArgusApp {
             host,
             port,
             fingerprint,
+            previous_fingerprint,
         };
         if let Some(session) = self.remote_file_sessions.get_mut(&session_id) {
             session.status = RemoteFileStatus::AwaitingHostKey;
@@ -2308,12 +2288,15 @@ impl ArgusApp {
     }
 
     /// 设置远程文件会话的 SSH 主机指纹确认弹窗状态。
-    fn open_remote_file_host_key_prompt(
+    pub(crate) fn open_remote_file_host_key_prompt(
         &mut self,
         session_id: usize,
         link_id: crate::remote::connection::ConnectionNodeId,
         pending: PendingHostKey,
     ) {
+        if self.connection_dialog.is_some() {
+            return;
+        }
         self.connection_dialog = Some(crate::app::ConnectionDialogState::ConfirmHostKey(
             ConnectionHostKeyPromptState {
                 session_id,
@@ -2322,6 +2305,8 @@ impl ArgusApp {
                 host: pending.host,
                 port: pending.port,
                 fingerprint: pending.fingerprint,
+                previous_fingerprint: pending.previous_fingerprint,
+                error_message: None,
             },
         ));
     }
@@ -2381,6 +2366,7 @@ impl ArgusApp {
             self.placeholder_notice = format!("{protocol_label} 无法发送文件操作命令");
             return false;
         }
+        session.transfer_progress = None;
         session.status = busy_status;
         session.message = Some(busy_message.to_string());
         self.placeholder_notice = busy_message.to_string();

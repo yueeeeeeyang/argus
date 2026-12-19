@@ -5,21 +5,22 @@
 //! 主要功能：根据日志大小选择内存行文档或分页文档，避免超大日志被整体解码成单个字符串。
 
 use std::collections::{HashMap, VecDeque};
-use std::fs::File;
-use std::io::Read;
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context as _, Result, bail};
 
+use super::line_window::{LineWindow, decode_line_window};
+use super::preview::LogPreview;
 use crate::loader::SourceLocation;
 use crate::log_io::encoding_detector::{
-    DecodedText, decode_log_bytes, decode_log_bytes_with_known_encoding,
+    DecodedText, decode_log_bytes, decode_log_bytes_with_known_encoding, sample_encoding,
 };
 use crate::log_io::line_index::{
     LineIndex, LineIndexEntry, build_line_index_with_encoding_and_cancel, checked_line_span,
+    for_each_line_span,
 };
 use crate::log_io::mmap_backend::MappedLogFile;
 
@@ -32,13 +33,11 @@ const PAGED_CACHE_ENTRY_OVERHEAD_BYTES: usize =
     2 * std::mem::size_of::<(usize, PagedLine)>() + 3 * std::mem::size_of::<usize>();
 /// 分页搜索批量读取字节上限；顺序扫描时按字节窗口合并行，避免逐行 seek/read。
 const PAGED_SEARCH_BATCH_BYTES: u64 = 8 * 1024 * 1024;
-/// 编码检测采样大小；大文件只读取开头样本判断编码。
-const ENCODING_SAMPLE_BYTES: usize = 4 * 1024 * 1024;
 
 /// 打开日志的请求模型，隔离 UI 状态和底层读取实现。
 #[derive(Clone, Debug)]
 pub(crate) struct OpenLogRequest {
-    /// 来源位置；工作目录物化后统一为普通文件路径。
+    /// 来源位置，读取前由来源提供完整工作副本。
     pub location: SourceLocation,
     /// UI 展示名称。
     pub label: String,
@@ -47,7 +46,7 @@ pub(crate) struct OpenLogRequest {
 }
 
 /// 日志读取生命周期状态，存入应用状态供内容区和状态栏展示。
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) enum LogOpenState {
     /// 尚未开始读取。
     Idle,
@@ -55,6 +54,8 @@ pub(crate) enum LogOpenState {
     Loading {
         /// 读取提示，用于状态栏展示。
         message: String,
+        preview: Option<LogPreview>,
+        _task: ReaderTask,
     },
     /// 日志已完成首轮读取并可显示文本。
     Ready(LogReaderHandle),
@@ -63,6 +64,16 @@ pub(crate) enum LogOpenState {
         /// 错误详情。
         message: String,
     },
+}
+
+/// 任务所有者随读取状态一起释放，关闭标签、替换来源时中止后台扫描。
+#[derive(Default, Debug)]
+pub(crate) struct ReaderTask(pub(crate) Arc<AtomicBool>);
+
+impl Drop for ReaderTask {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
 }
 
 /// 打开后的日志读取句柄，保存统一文档模型并提供状态栏统计。
@@ -74,8 +85,6 @@ pub(crate) struct LogReaderHandle {
     pub path: String,
     /// 当前日志文档。
     document: LogDocument,
-    /// 本次打开实际读取或物化的原始字节数，供 Agent 扫描预算核算。
-    byte_len: u64,
 }
 
 impl LogReaderHandle {
@@ -97,11 +106,6 @@ impl LogReaderHandle {
         self.document.line_count()
     }
 
-    /// 返回本次读取的原始字节数；压缩条目使用解压后的日志大小。
-    pub(crate) fn byte_len(&self) -> u64 {
-        self.byte_len
-    }
-
     /// 返回日志文本是否为空。
     pub(crate) fn is_empty(&self) -> bool {
         self.document.line_count() == 0
@@ -114,29 +118,6 @@ impl LogReaderHandle {
         max_lines: usize,
     ) -> Result<Vec<DisplayedLogLine>> {
         self.document.lines(start_line, max_lines)
-    }
-
-    /// 只读取已经命中的缓存行；分页日志缺失行不会触发文件 I/O。
-    ///
-    /// 参数说明：
-    /// - `start_line`：起始 0 基行号。
-    /// - `max_lines`：最大读取行数。
-    ///
-    /// 返回值：与请求范围等长的行槽位；`None` 表示该行尚未进入分页缓存。
-    pub(crate) fn cached_lines(
-        &self,
-        start_line: usize,
-        max_lines: usize,
-    ) -> Vec<Option<DisplayedLogLine>> {
-        self.document.cached_lines(start_line, max_lines)
-    }
-
-    /// 判断指定行范围是否已经完整进入缓存，供 UI 决定是否需要后台预取。
-    pub(crate) fn has_cached_lines(&self, start_line: usize, max_lines: usize) -> bool {
-        self.document
-            .cached_lines(start_line, max_lines)
-            .iter()
-            .all(Option::is_some)
     }
 
     /// 返回用于横向滚动估算的最长显示列数，不在分页文档中读取正文。
@@ -194,35 +175,6 @@ impl LogDocument {
                             .collect()
                     })
             }
-        }
-    }
-
-    /// 只从现有缓存读取日志行；分页文档不会在 UI 渲染期访问文件。
-    fn cached_lines(&self, start_line: usize, max_lines: usize) -> Vec<Option<DisplayedLogLine>> {
-        match self {
-            Self::InMemory(document) => document
-                .lines
-                .iter()
-                .enumerate()
-                .skip(start_line)
-                .take(max_lines)
-                .map(|(line_number, text)| {
-                    Some(DisplayedLogLine {
-                        line_number,
-                        text: text.clone(),
-                    })
-                })
-                .collect(),
-            Self::Paged(document) => document
-                .cached_visible_lines(start_line, max_lines)
-                .into_iter()
-                .map(|line| {
-                    line.map(|line| DisplayedLogLine {
-                        line_number: line.line_number,
-                        text: line.text.to_string(),
-                    })
-                })
-                .collect(),
         }
     }
 
@@ -302,20 +254,24 @@ impl PagedLogDocument {
     /// 返回值：可按行分页读取的文档。
     #[cfg(test)]
     pub(crate) fn open(path: PathBuf, preferred_encoding: String) -> Result<Self> {
-        Self::open_with_cancel_flag(path, preferred_encoding, &AtomicBool::new(false))
+        Self::from_mapping(
+            path.clone(),
+            Arc::new(MappedLogFile::open(&path)?),
+            preferred_encoding,
+            &AtomicBool::new(false),
+        )
     }
 
-    /// 从可 seek 路径创建分页文档，并允许后台任务在行索引扫描块边界取消。
-    pub(crate) fn open_with_cancel_flag(
+    /// 由同一映射完成编码检测、索引和后续分页，避免打开两次文件。
+    fn from_mapping(
         path: PathBuf,
+        mapped: Arc<MappedLogFile>,
         preferred_encoding: String,
         cancel_flag: &AtomicBool,
     ) -> Result<Self> {
-        let encoding = detect_encoding_from_file_sample(&path, &preferred_encoding)?;
-        let line_index = build_line_index_with_encoding_and_cancel(&path, &encoding, cancel_flag)?;
-        // 映射在打开阶段建立：失败立刻上报，避免滚动到某一行才暴露读取问题。
-        let mapped = MappedLogFile::open(&path)?;
-
+        let encoding = sample_encoding(mapped.as_slice(), &preferred_encoding);
+        let line_index =
+            build_line_index_with_encoding_and_cancel(mapped.clone(), &encoding, cancel_flag)?;
         Ok(Self {
             path,
             encoding,
@@ -325,7 +281,7 @@ impl PagedLogDocument {
             cache: Arc::new(Mutex::new(PagedLineCache::new(
                 PAGED_DECODE_CACHE_LIMIT_BYTES,
             ))),
-            mapped: Arc::new(mapped),
+            mapped,
         })
     }
 
@@ -408,26 +364,28 @@ impl PagedLogDocument {
         Ok(ordered.into_iter().flatten().collect())
     }
 
-    /// 只读取分页缓存中的连续可见行，缓存缺失时返回空槽位并且不访问文件。
-    pub(crate) fn cached_visible_lines(
+    /// 仅在后台准备可见区。超长行不放入整行缓存，避免单行超过预算后被反复解码和淘汰。
+    pub(crate) fn viewport(
         &self,
-        start_line: usize,
-        max_lines: usize,
-    ) -> Vec<Option<PagedLine>> {
-        if max_lines == 0 || start_line >= self.line_index.len() {
-            return Vec::new();
-        }
-
-        let end_line = start_line
-            .saturating_add(max_lines)
-            .min(self.line_index.len());
-        let Ok(cache) = self.cache.lock() else {
-            return (start_line..end_line).map(|_| None).collect();
-        };
-
-        (start_line..end_line)
-            .map(|line_number| cache.get(line_number))
-            .collect()
+        rows: Range<usize>,
+        columns: Range<usize>,
+    ) -> Result<Vec<LineWindow>> {
+        const MAX_CACHED_LINE_BYTES: u32 = 64 * 1024;
+        rows.map(|number| {
+            let entry = self.line_index.get(number).context("分页预取行号越界")?;
+            if entry.byte_len > MAX_CACHED_LINE_BYTES {
+                let bytes = self.read_byte_span(entry.offset, u64::from(entry.byte_len))?;
+                decode_line_window(bytes, &self.effective_encoding_label(), columns.clone())
+            } else {
+                let line = self.read_line(number)?.context("分页预取行已失效")?;
+                Ok(LineWindow {
+                    text: line.text.to_string(),
+                    start_column: 0,
+                    start_byte: 0,
+                })
+            }
+        })
+        .collect()
     }
 
     /// 按行号升序遍历分页日志行，读取时按连续字节窗口合并 I/O。
@@ -829,55 +787,119 @@ impl LogFileReader {
     /// - `request`：包含来源 ID、位置、标签和默认编码。
     ///
     /// 返回值：读取成功的句柄；失败时带上下文错误。
+    #[cfg(test)]
     pub(crate) fn open(request: OpenLogRequest) -> Result<LogReaderHandle> {
-        Self::open_with_cancel_flag(request, Arc::new(AtomicBool::new(false)))
+        Self::open_with_preview(request, &AtomicBool::new(false), None)
     }
 
-    /// 打开日志并在归档数据块及主要阶段边界检查共享取消标记。
-    ///
-    /// 该入口供搜索和 Agent 工具使用；已有 UI 普通打开流程继续调用 [`Self::open`]。
-    pub(crate) fn open_with_cancel_flag(
+    /// 日志正文只使用准备完成的工作副本。可选预览在全量解码或行索引之前交给前台。
+    pub(crate) fn open_with_preview(
         request: OpenLogRequest,
-        cancel_flag: Arc<AtomicBool>,
+        cancelled: &AtomicBool,
+        preview: Option<async_channel::Sender<LogPreview>>,
     ) -> Result<LogReaderHandle> {
-        if cancel_flag.load(Ordering::Relaxed) {
+        let wants_preview = preview.is_some();
+        let mut sender = preview;
+        let mut publish = |bytes: &[u8]| -> Result<()> {
+            if let Some(sender) = sender.take() {
+                let prefix =
+                    LogPreview::new(request.label.clone(), bytes, &request.default_encoding);
+                sender
+                    .try_send(prefix)
+                    .map_err(|_| anyhow::anyhow!("日志预览已取消"))?;
+            }
+            Ok(())
+        };
+        let mapped = if wants_preview {
+            open_mapping(&request, cancelled, Some(&mut publish))?
+        } else {
+            open_mapping(&request, cancelled, None)?
+        };
+        let byte_len = mapped.len() as u64;
+        if byte_len > crate::loader::workspace::PREVIEW_THRESHOLD_BYTES {
+            publish(mapped.as_slice())?;
+        }
+        if cancelled.load(Ordering::Relaxed) {
             bail!("日志读取已取消");
         }
-        match &request.location {
-            SourceLocation::LocalPath(path) => open_local_log(request.clone(), path, &cancel_flag),
+        if byte_len <= LARGE_LOG_THRESHOLD_BYTES {
+            return build_memory_handle(request, mapped.as_slice());
         }
+        let path = request.location.path().to_owned();
+        let document = LogDocument::Paged(PagedLogDocument::from_mapping(
+            path,
+            Arc::new(mapped),
+            request.default_encoding,
+            cancelled,
+        )?);
+        Ok(LogReaderHandle {
+            label: request.label,
+            path: request.location.display_path(),
+            document,
+        })
+    }
+
+    /// 全文扫描只按序访问一次。小文件沿用完整解码，大文件逐行回调且结束前不猜测总行数。
+    /// 返回文件大小和已访问行数，回调返回 false 时提前结束，读取或取消错误继续上抛。
+    pub(crate) fn scan_with_cancel_flag(
+        request: OpenLogRequest,
+        cancel_flag: Arc<AtomicBool>,
+        mut on_line: impl FnMut(DisplayedLogLine, Option<usize>) -> bool,
+    ) -> Result<(u64, usize)> {
+        let mapped = open_mapping(&request, &cancel_flag, None)?;
+        let byte_len = mapped.len() as u64;
+        let mut visited = 0;
+        if byte_len <= LARGE_LOG_THRESHOLD_BYTES {
+            let decoded = decode_log_bytes(mapped.as_slice(), &request.default_encoding);
+            let lines = split_decoded_lines(&decoded.text);
+            let count = lines.len();
+            for (line_number, text) in lines.into_iter().enumerate() {
+                if cancel_flag.load(Ordering::Relaxed) {
+                    bail!("日志读取已取消");
+                }
+                visited += 1;
+                if !on_line(DisplayedLogLine { line_number, text }, Some(count)) {
+                    break;
+                }
+            }
+        } else {
+            let initial = sample_encoding(mapped.as_slice(), &request.default_encoding);
+            let mut encoding = initial.clone();
+            for_each_line_span(&mapped, &initial, &cancel_flag, |line_number, entry| {
+                let bytes = mapped.byte_span(entry.offset, u64::from(entry.byte_len))?;
+                let decoded = decode_log_bytes_with_known_encoding(
+                    bytes,
+                    &encoding,
+                    &request.default_encoding,
+                );
+                encoding = decoded.encoding_label;
+                visited += 1;
+                Ok(on_line(
+                    DisplayedLogLine {
+                        line_number,
+                        text: decoded.text,
+                    },
+                    None,
+                ))
+            })?;
+        }
+        Ok((byte_len, visited))
     }
 }
 
-/// 打开本地普通日志文件，根据大小选择内存或分页。
-fn open_local_log(
-    request: OpenLogRequest,
-    path: &Path,
-    cancel_flag: &AtomicBool,
-) -> Result<LogReaderHandle> {
-    if !path.is_file() {
-        bail!("日志来源不是普通文件：{}", path.display());
-    }
-    let metadata =
-        std::fs::metadata(path).with_context(|| format!("无法读取日志文件：{}", path.display()))?;
-    if cancel_flag.load(Ordering::Relaxed) {
-        bail!("日志读取已取消");
-    }
-    if metadata.len() > LARGE_LOG_THRESHOLD_BYTES {
-        return build_paged_handle(request, path.to_path_buf(), metadata.len(), cancel_flag);
-    }
-
-    let mapped = MappedLogFile::open(path)?;
-    if cancel_flag.load(Ordering::Relaxed) {
-        bail!("日志读取已取消");
-    }
-    // 直接在映射切片上解码，省去整份原始字节到 `Vec<u8>` 的额外副本。
-    build_memory_handle(request, mapped.as_slice())
+/// 搜索和阅读都在工作目录内打开经过校验的文件，避免以写入中的文件建立映射。
+fn open_mapping(
+    request: &OpenLogRequest,
+    cancelled: &AtomicBool,
+    preview: Option<&mut crate::loader::log_source::PrefixCallback<'_>>,
+) -> Result<MappedLogFile> {
+    let stopped = || cancelled.load(Ordering::Relaxed);
+    let path = request.location.prepare_with_preview(&stopped, preview)?;
+    MappedLogFile::open(path)
 }
 
 /// 从完整字节构建内存行文档。
 fn build_memory_handle(request: OpenLogRequest, bytes: &[u8]) -> Result<LogReaderHandle> {
-    let byte_len = bytes.len() as u64;
     let decoded = decode_log_bytes(bytes, &request.default_encoding);
     let lines = split_decoded_lines(&decoded.text);
     let longest_line_index = longest_line_index(&lines);
@@ -894,41 +916,7 @@ fn build_memory_handle(request: OpenLogRequest, bytes: &[u8]) -> Result<LogReade
         label: request.label,
         path: request.location.display_path(),
         document,
-        byte_len,
     })
-}
-
-/// 从本地可 seek 文件构建分页文档句柄。
-fn build_paged_handle(
-    request: OpenLogRequest,
-    path: PathBuf,
-    total_bytes: u64,
-    cancel_flag: &AtomicBool,
-) -> Result<LogReaderHandle> {
-    let document = LogDocument::Paged(PagedLogDocument::open_with_cancel_flag(
-        path,
-        request.default_encoding.clone(),
-        cancel_flag,
-    )?);
-
-    Ok(LogReaderHandle {
-        label: request.label,
-        path: request.location.display_path(),
-        document,
-        byte_len: total_bytes,
-    })
-}
-
-/// 从大文件开头样本检测编码。
-fn detect_encoding_from_file_sample(path: &Path, preferred_encoding: &str) -> Result<String> {
-    let mut file =
-        File::open(path).with_context(|| format!("无法读取日志编码样本：{}", path.display()))?;
-    let mut bytes = vec![0_u8; ENCODING_SAMPLE_BYTES];
-    let read = file
-        .read(&mut bytes)
-        .with_context(|| format!("无法读取日志编码样本：{}", path.display()))?;
-    bytes.truncate(read);
-    Ok(decode_log_bytes(&bytes, preferred_encoding).encoding_label)
 }
 
 /// 将解码后的完整文本拆为行，不把末尾换行额外显示为空行。
@@ -987,6 +975,58 @@ fn display_column_count(line: &str) -> usize {
 mod tests {
     use super::{PAGED_CACHE_ENTRY_OVERHEAD_BYTES, PagedLine, PagedLineCache};
     use std::sync::Arc;
+
+    /// 一行超过整份缓存预算时仍能切换可见列，预览只交付一次，整行不会进入缓存。
+    #[test]
+    fn preview_and_viewport_handle_a_line_larger_than_the_cache() {
+        use super::{LogDocument, LogFileReader, OpenLogRequest, SourceLocation};
+        use std::io::Write;
+        use std::sync::atomic::AtomicBool;
+
+        let dir = crate::config::paths::temporary_test_dir("wide-log-preview");
+        let path = dir.path().join("wide.log");
+        let chunk = vec![b'x'; 1024 * 1024];
+        let mut file = std::fs::File::create(&path).unwrap();
+        for _ in 0..=super::PAGED_DECODE_CACHE_LIMIT_BYTES / chunk.len() {
+            file.write_all(&chunk).unwrap();
+        }
+        file.write_all(b"\r\nsecond").unwrap();
+        drop(file);
+        let request = OpenLogRequest {
+            location: SourceLocation::LocalPath(path),
+            label: "wide.log".into(),
+            default_encoding: "UTF-8".into(),
+        };
+        let (sender, receiver) = async_channel::bounded(1);
+        let handle = LogFileReader::open_with_preview(
+            request.clone(),
+            &AtomicBool::new(false),
+            Some(sender),
+        )
+        .unwrap();
+        let preview = receiver.try_recv().unwrap();
+        assert_eq!(preview.rows.len(), 1);
+        assert_eq!(preview.rows[0], "x".repeat(2048));
+        assert!(receiver.is_closed());
+        let LogDocument::Paged(document) = handle.document() else {
+            panic!("超长日志应使用分页阅读");
+        };
+        assert_eq!(document.line_count(), 2);
+        let first = document.viewport(0..2, 0..40).unwrap();
+        assert_eq!(first[0].text, "x".repeat(40));
+        assert_eq!(first[1].text, "second");
+        let next = document.viewport(0..1, 100_000..100_040).unwrap();
+        assert_eq!(next[0].text, first[0].text);
+        assert_eq!(next[0].start_byte, 100_000);
+        assert!(document.cache.lock().unwrap().get(0).is_none());
+        assert!(document.viewport(2..3, 0..40).is_err());
+        let (sender, receiver) = async_channel::bounded(1);
+        assert!(
+            LogFileReader::open_with_preview(request, &AtomicBool::new(true), Some(sender))
+                .is_err()
+        );
+        assert!(receiver.try_recv().is_err());
+    }
 
     /// 缓存命中不重排整个队列，短行和空行的结构开销也参与淘汰。
     #[test]
